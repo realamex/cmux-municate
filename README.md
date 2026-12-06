@@ -42,7 +42,7 @@ from the [example](examples/config.json) without overwriting an existing file.
 Set each role's default Harness in `roles`, use `--as` for a one-off override,
 and run `cmux-municate config` to inspect the effective settings and file path.
 `./install.sh --all` enables the options applicable to installed harnesses.
-The Skill also supports `npx skills add realamex/cmux-municate` once published.
+The Skill also supports `npx skills add realamex/cmux-municate`.
 
 ### Optional Skill trigger fallback
 

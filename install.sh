@@ -66,14 +66,6 @@ else
     fi
 fi
 link_owned "$repo/bin/cmux-municate" "$cli"
-if [ "$uninstall" -eq 0 ]; then
-    for link in "$HOME/.local/bin/agent-"*; do
-        [ -L "$link" ] || continue
-        case "$(readlink "$link")" in
-            "$repo/bin/agent-"*|*/cmux-bus/bin/agent-*) rm "$link";;
-        esac
-    done
-fi
 if [ "$skills" -eq 1 ]; then
     for dir in "${skill_homes[@]}"; do
         [ ! -d "$dir" ] || link_owned "$repo/skills/cmux-municate" "$dir/skills/cmux-municate"

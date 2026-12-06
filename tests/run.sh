@@ -541,11 +541,9 @@ jq -e '.sessions | has("cached") and has("unknown") and (has("archived") or has(
 echo 'ok - session.list hits, 12-wide fallback, and authoritative prune'
 
 mkdir -p "$HOME/.local/bin" "$HOME/.agents" "$HOME/.claude" "$HOME/.gemini/config"
-ln -s "$repo/bin/agent-send" "$HOME/.local/bin/agent-send"
-ln -s /invalid/unrelated "$HOME/.local/bin/agent-unrelated"
 printf '%s\n' '{"unrelated":{}}' > "$HOME/.gemini/config/hooks.json"
 "$repo/install.sh"
-[ -L "$HOME/.local/bin/cmux-municate" ] && [ ! -L "$HOME/.local/bin/agent-send" ] && [ -L "$HOME/.local/bin/agent-unrelated" ]
+[ -L "$HOME/.local/bin/cmux-municate" ]
 [ ! -e "$XDG_CONFIG_HOME/opencode/tui-plugins" ] && [ ! -e "$XDG_CONFIG_HOME/cmux-municate" ]
 CMUX_MUNICATE_CONFIG_FILE="$scratch/override/config.json" "$repo/install.sh" --init-config
 cmp "$repo/examples/config.json" "$scratch/override/config.json"

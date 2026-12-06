@@ -31,7 +31,7 @@ cmux-municate roster --probe
   {"permissions":{"allow":["Bash(cmux-municate *)"]}}
   ```
 
-`./install.sh --init-config` 从[示例](examples/config.json)创建 `~/.config/cmux-municate/config.json`，保留已有配置。在 `roles` 中设置各角色的默认 Harness，临时覆盖用 `--as`，通过 `cmux-municate config` 查看生效配置及路径。`./install.sh --all` 按已安装 Harness 启用适用项。公开发布后也可用 `npx skills add realamex/cmux-municate` 安装 Skill。
+`./install.sh --init-config` 从[示例](examples/config.json)创建 `~/.config/cmux-municate/config.json`，保留已有配置。在 `roles` 中设置各角色的默认 Harness，临时覆盖用 `--as`，通过 `cmux-municate config` 查看生效配置及路径。`./install.sh --all` 按已安装 Harness 启用适用项。也可用 `npx skills add realamex/cmux-municate` 安装 Skill。
 
 ### 可选触发词兜底
 

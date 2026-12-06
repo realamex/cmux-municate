@@ -7,6 +7,7 @@ for file in bin/cmux-municate bin/lib/*.sh bin/cmd/* bin/drivers/*.sh install.sh
     bash -n "$file" || exit 1
 done
 CMUX_MUNICATE_NO_ASYNC_NOTIFY=1 bash tests/run.sh
+npx skills add . --list
 git diff --check
 ```
 
