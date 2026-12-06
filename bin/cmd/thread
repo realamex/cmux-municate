@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+# cmux-municate thread [--state-dir DIR] [--json] <id>
+# Show the full event history for a thread.
+
+set -euo pipefail
+
+
+usage() {
+    echo "usage: cmux-municate thread [--state-dir DIR] [--json] <id>" >&2
+    municate_common_usage >&2
+    exit "${1:-2}"
+}
+
+json=0
+municate_parse_common "$@"
+if [ "${#CMUX_MUNICATE_REMAINING_ARGS[@]}" -gt 0 ]; then
+    set -- "${CMUX_MUNICATE_REMAINING_ARGS[@]}"
+else
+    set --
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) json=1; shift;;
+        --help|-h) usage 0;;
+        --*) echo "cmux-municate thread: unknown flag '$1'" >&2; exit 2;;
+        *) break;;
+    esac
+done
+
+[ $# -eq 1 ] || usage
+id="$1"
+
+municate_set_paths
+municate_need_existing
+
+thread=$(jq -Rsr --arg id "$id" '
+    def root($m;$e): if $e.ref==null then $e.id else root($m;$m[$e.ref]) end;
+    split("\n") | map(fromjson?) |
+    map(select(type=="object" and .id)) as $events |
+    ($events | map({key:.id,value:.}) | from_entries) as $m |
+    if $m[$id] == null then
+        null
+    else
+        root($m;$m[$id]) as $root |
+        $events
+        | map(. + {root: root($m;.)})
+        | map(select(.root == $root))
+    end
+' "$CMUX_MUNICATE_FILE")
+
+[ "$thread" != null ] || {
+    echo "cmux-municate thread: unknown event id '$id'" >&2
+    exit 1
+}
+
+if [ "$json" -eq 1 ]; then
+    printf '%s\n' "$thread"
+    exit 0
+fi
+
+root=$(printf '%s' "$thread" | jq -r '.[0].root')
+count=$(printf '%s' "$thread" | jq 'length')
+last_status=$(printf '%s' "$thread" | jq -r '.[-1].status')
+
+echo "thread: $root"
+echo "events: $count"
+echo "status: $last_status"
+jq -r '.[] |
+    .type as $type |
+    (.ts // "") as $timestamp |
+    (try ($timestamp | fromdateiso8601 | strflocaltime("%H:%M:%S")) catch $timestamp) as $time |
+    "\n[\($type)] \(.from) -> \(.to) (id=\(.id), \($time))\n\n\(.body | sub("(\\r?\\n)+$"; ""))"
+' <<< "$thread"

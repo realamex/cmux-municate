@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+set -euo pipefail
+
+
+usage() {
+    cat >&2 <<EOF
+usage: cmux-municate spawn [--state-dir DIR] \\
+         [--role ROLE] [--as <HARNESS>] [--model M] [--dir left|right|up|down] [--focus] \\
+         [--task TEXT | --task-file PATH] [--say TEXT | --no-say] \
+         [--ready-timeout N] <name>
+
+  Create and register a Harness session.
+
+  --as HARNESS     which agent CLI to launch (defaults to the configured Harness)
+  --route ROUTE     cmux or api (default: harness's route)
+  --role ROLE      configured role (see 'cmux-municate config')
+  --mode MODE      override configured Harness mode
+  --new-workspace [TITLE]  create a cmux workspace
+  --workspace ID   use an existing cmux workspace (UUID, ref or cmux://workspace URL)
+  --model M         model override; "default" uses the CLI's own default
+  --split [--dir D] open as a side-by-side pane split instead of a background tab
+  --tab             open a tab instead of the Harness default workspace
+  --dir DIR         split direction (left|right|up|down) [default: right; implies --split]
+  --title TEXT      tab title (default: "<model> - <harness>")
+  --no-rename       leave the tab title untouched
+  --focus           focus the new pane (default: keep focus on the caller)
+  --task TEXT       send <name> a first brief once it registers
+  --task-file PATH  read the first task from a file or - for stdin
+  --say TEXT        custom onboarding message (default: a generic orientation)
+  --no-say          do not send any onboarding message (spawn bare)
+  --ready-timeout N seconds to wait for registration / pane readiness [default: 25]
+
+
+EOF
+    municate_common_usage >&2
+    exit "${1:-2}"
+}
+
+harness=""
+route=""
+ready_timeout=""
+unset role profile_name
+mode_override=""
+new_workspace=0
+workspace_title=""
+workspace_title_index=-1
+target_workspace=""
+model=""
+dir="right"
+split_mode=0
+tab_mode=0
+focus="false"
+task=""
+task_file=""
+task_set=0
+say=""
+no_say=0
+tab_title=""
+title_set=0
+no_rename=0
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)       usage 0;;
+        --state-dir)       [ $# -ge 2 ] && [ -n "$2" ] || usage; CMUX_MUNICATE_CLI_DIR="$2"; shift;;
+        --state-dir=*)     CMUX_MUNICATE_CLI_DIR="${1#*=}";;
+        --channel)      [ $# -ge 2 ] && [ -n "$2" ] || usage; CMUX_MUNICATE_CLI_CHANNEL="$2"; shift;;
+        --channel=*)    CMUX_MUNICATE_CLI_CHANNEL="${1#*=}"; [ -n "$CMUX_MUNICATE_CLI_CHANNEL" ] || usage;;
+        --as)            [ $# -ge 2 ] || usage; harness="$2"; shift;;
+        --route)         [ $# -ge 2 ] || usage; route="$2"; shift;;
+        --route=*)       route="${1#*=}";;
+        --profile)       [ $# -ge 2 ] || usage; profile_name="$2"; shift;;
+        --profile=*)     profile_name="${1#*=}";;
+        --role)          [ $# -ge 2 ] || usage; role="$2"; shift;;
+        --role=*)        role="${1#*=}";;
+        --mode)          [ $# -ge 2 ] || usage; mode_override="$2"; shift;;
+        --mode=*)        mode_override="${1#*=}";;
+        --workspace)     [ $# -ge 2 ] && [ -n "$2" ] || usage; target_workspace="$2"; shift;;
+        --workspace=*)   target_workspace="${1#*=}"; [ -n "$target_workspace" ] || usage;;
+        --new-workspace=*) new_workspace=1; workspace_title="${1#*=}";;
+        --new-workspace)
+            new_workspace=1
+            case "${2:-}" in
+                ''|-*) ;;
+                *) workspace_title_index="${#args[@]}"; args+=("$2"); shift;;
+            esac
+            ;;
+        --as=*)          harness="${1#--as=}";;
+        --model)         [ $# -ge 2 ] || usage; model="$2"; shift;;
+        --model=*)       model="${1#--model=}";;
+        --split)         split_mode=1;;
+        --tab)           tab_mode=1;;
+        --dir)           [ $# -ge 2 ] || usage; dir="$2"; split_mode=1; shift;;
+        --dir=*)         dir="${1#--dir=}"; split_mode=1;;
+        --title)         [ $# -ge 2 ] || usage; tab_title="$2"; title_set=1; shift;;
+        --title=*)       tab_title="${1#--title=}"; title_set=1;;
+        --no-rename)     no_rename=1;;
+        --focus)         focus="true";;
+        --task)          [ $# -ge 2 ] || usage; task="$2"; task_set=1; shift;;
+        --task=*)        task="${1#--task=}"; task_set=1;;
+        --task-file)     [ $# -ge 2 ] && [ -n "$2" ] || usage; task_file="$2"; shift;;
+        --task-file=*)   task_file="${1#*=}"; [ -n "$task_file" ] || usage;;
+        --say)           [ $# -ge 2 ] || usage; say="$2"; shift;;
+        --say=*)         say="${1#--say=}";;
+        --no-say)        no_say=1;;
+        --ready-timeout) [ $# -ge 2 ] || usage; ready_timeout="$2"; shift;;
+        --ready-timeout=*) ready_timeout="${1#--ready-timeout=}";;
+        --)              shift; args+=("$@"); break;;
+        -*)              echo "cmux-municate spawn: unknown option '$1'" >&2; usage;;
+        *)               args+=("$1");;
+    esac
+    shift
+done
+
+if [ "$workspace_title_index" -ge 0 ] && [ "${#args[@]}" -eq 2 ]; then
+    workspace_title="${args[$workspace_title_index]}"
+    args=("${args[$((1 - workspace_title_index))]}")
+fi
+[ "${#args[@]}" -eq 1 ] || usage
+name="${args[0]}"
+[[ "$name" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || {
+    echo "cmux-municate spawn: name must be lowercase, start with a letter, [a-z0-9_-], 1..32 chars" >&2
+    exit 2
+}
+explicit_model="$model"
+AGENT_CONFIG_JSON_CACHE="$(agent_config_load_json warn)"
+role="${role-${profile_name-$(jq -r '.default_role // "exec"' <<< "$AGENT_CONFIG_JSON_CACHE")}}"
+[[ "$role" =~ ^[a-zA-Z0-9._-]+$ ]] || {
+    echo 'cmux-municate spawn: --role must match ^[a-zA-Z0-9._-]+$' >&2
+    exit 2
+}
+role_resolution="$(agent_role_resolve "$role" "$harness")"
+harness="$(jq -r '.harness' <<< "$role_resolution")"
+role_settings="$(jq -c '.settings' <<< "$role_resolution")"
+if ! jq -e '.configured' <<< "$role_resolution" >/dev/null; then
+    printf "cmux-municate spawn: warning: unknown role '%s'; using Harness defaults\n" "$role" >&2
+fi
+agent_harness_known "$harness" || {
+    echo "cmux-municate spawn: unknown harness '$harness' — known Harnesses:" >&2
+    agent_harness_names | sed 's/^/  /' >&2
+    echo "cmux-municate spawn: add one with './install.sh --init-config' then edit the config" >&2
+    exit 1
+}
+if ! harness_bin="$(agent_harness_find_bin "$harness")"; then
+    printf "cmux-municate spawn: Harness '%s' is not installed. Installed Harnesses:\n" "$harness" >&2
+    installed=0
+    while IFS= read -r candidate; do
+        if agent_harness_find_bin "$candidate" >/dev/null; then
+            printf '  %s\n' "$candidate" >&2
+            installed=1
+        fi
+    done < <(agent_harness_names)
+    [ "$installed" -eq 1 ] || printf '  (none)\n' >&2
+    config_file="$(agent_config_file)"
+    printf 'cmux-municate spawn: retry with cmux-municate spawn --role %q --as <harness> %q\n' "$role" "$name" >&2
+    printf 'cmux-municate spawn: change .roles[%s].default_harness in %s\n' "$(jq -nc --arg role "$role" '$role')" "$config_file" >&2
+    [ -e "$config_file" ] || printf 'cmux-municate spawn: create it with ./install.sh --init-config\n' >&2
+    exit 1
+fi
+configured_route="$(agent_harness_field "$harness" route)"
+configured_route="${configured_route:-cmux}"
+driver="$(agent_harness_field "$harness" driver)"
+driver="${driver:-generic}"
+route="${route:-$configured_route}"
+case "$route:$configured_route:$driver" in
+    api:api:opencode|cmux:cmux:generic|cmux:cmux:agy) ;;
+    *) echo "cmux-municate spawn: route '$route' conflicts with '$harness' ($configured_route/$driver); choose a matching Harness (opencode-pane for cmux, opencode for api)" >&2; exit 2;;
+esac
+ready_timeout="${ready_timeout:-$(agent_harness_field "$harness" ready_timeout)}"
+ready_timeout="${ready_timeout:-25}"
+[ "$new_workspace" -eq 0 ] || { [ -z "$target_workspace" ] && [ "$split_mode" -eq 0 ]; } || usage
+[ "$tab_mode" -eq 0 ] || { [ "$new_workspace" -eq 0 ] && [ "$split_mode" -eq 0 ]; } || usage
+if [ "$route" = api ]; then
+    [ "$new_workspace" -eq 0 ] && [ -z "$target_workspace" ] && [ "$split_mode" -eq 0 ] && [ "$tab_mode" -eq 0 ] && [ "$focus" = false ] || usage
+    [ -z "$mode_override" ] || { echo 'cmux-municate spawn: API sessions start in Plan mode' >&2; exit 2; }
+fi
+if [ -n "$task_file" ]; then
+    [ "$task_set" -eq 0 ] || usage
+    task_set=1
+    municate_prepare_body "$task_file" ""
+    [ "$task_file" != - ] || task_file="$CMUX_MUNICATE_BODY_TEMP"
+fi
+case "$dir" in
+    left|right|up|down) ;;
+    *) echo "cmux-municate spawn: --dir must be left|right|up|down" >&2; exit 2;;
+esac
+case "$ready_timeout" in
+    ''|*[!0-9]*) echo "cmux-municate spawn: --ready-timeout must be a whole number of seconds" >&2; exit 2;;
+esac
+if [ "$driver" = opencode ] || [ "$(agent_harness_field "$harness" model_style)" = opencode ]; then
+    role_model="$(jq -r '.models.plan // .model // empty' <<< "$role_settings")"
+    default_model="$(agent_harness_field "$harness" default_models | jq -r '.plan // empty')"
+    default_model="${default_model:-$(agent_harness_field "$harness" default_model)}"
+else
+    role_model="$(jq -r '.model // empty' <<< "$role_settings")"
+    default_model="$(agent_harness_field "$harness" default_model)"
+fi
+
+my_address="${CMUX_SURFACE_ID:-}"
+if [ "$route" = api ]; then
+    AGENT_OPENCODE_BIN_CACHE="$harness_bin"
+elif [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+    agent_opencode_cache_bin || true
+fi
+municate_set_paths
+
+if [ "$route" = cmux ] && [ -z "$target_workspace" ] && [ "$new_workspace" -eq 0 ]; then
+    placement_default="$(agent_harness_field "$harness" placement)"
+    if [ -n "${CMUX_WORKSPACE_ID:-}" ] && municate_cmux_tree 2>/dev/null | jq -e --arg id "$CMUX_WORKSPACE_ID" '
+        any(.windows[]; .id == $id) and (any(.windows[].workspaces[]; .id == $id or .ref == $id) | not)
+    ' >/dev/null; then
+        new_workspace=1
+        split_mode=0
+    elif [ "$placement_default" = workspace ] && [ "$tab_mode" -eq 0 ] && [ "$split_mode" -eq 0 ]; then
+        new_workspace=1
+    fi
+fi
+
+if [ "$route" = cmux ] && [ -z "$my_address" ] && [ -z "$target_workspace" ] && [ "$new_workspace" -eq 0 ]; then
+    echo "cmux-municate spawn: no caller pane; use --workspace or --new-workspace" >&2
+    exit 1
+fi
+
+me="$(municate_ensure_caller)"
+municate_forward_options
+agent_operation_lock "$CMUX_MUNICATE_DIR/registry.lock"
+name="$(municate_collision_name "$name")"
+agent_operation_lock "$CMUX_MUNICATE_DIR/$name.spawn.lock"
+agent_operation_unlock "$CMUX_MUNICATE_DIR/registry.lock"
+CMUX_MUNICATE_RESERVED_NAME="$name"
+trap 'agent_operation_unlock; if [ -n "${CMUX_MUNICATE_BODY_TEMP:-}" ]; then rm -f "$CMUX_MUNICATE_BODY_TEMP"; fi' EXIT
+
+send_first_task() {
+    local address="$1" task_args
+    if [ -n "$task_file" ]; then
+        task_args=(--body-file "$task_file")
+    else
+        task_args=(-- "$task")
+    fi
+    CMUX_MUNICATE_TRUST_TARGET="$address" CMUX_MUNICATE_TRUST_CONTEXT_DIR="$address" \
+        AGENT_OPENCODE_BIN_CACHE="${AGENT_OPENCODE_BIN_CACHE:-}" \
+        CMUX_MUNICATE_INITIAL_EVENT_ID="${initial_id:-}" CMUX_MUNICATE_QUIET_RECEIPT=1 \
+        "$CMUX_MUNICATE_BIN" send "${CMUX_MUNICATE_FORWARD[@]}" "$name" send "${task_args[@]}"
+}
+
+if [ "$route" = api ]; then
+    opencode_spawn
+else
+    generic_spawn
+fi

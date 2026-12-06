@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+# cmux-municate init [--state-dir DIR] [--opencode] [--as HARNESS] <session_name>
+# Bootstrap a bus and register <session_name> in sessions.json without writing
+# repository files.
+
+set -euo pipefail
+
+
+usage() {
+    echo 'usage: cmux-municate init [bus options] [--opencode] [--as HARNESS] <name>'
+    municate_common_usage
+}
+municate_parse_common "$@"
+set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
+address="${CMUX_SURFACE_ID:-}"
+harness="" name="" use_opencode=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0;;
+        --no-files) ;;
+        --opencode) use_opencode=1;;
+        --as) [ "$#" -ge 2 ] || exit 2; harness="$2"; shift;;
+        --as=*) harness="${1#*=}";;
+        -*) usage >&2; exit 2;;
+        *) [ -z "$name" ] || exit 2; name="$1";;
+    esac
+    shift
+done
+[[ "$name" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || { usage >&2; exit 2; }
+municate_set_paths
+route=cmux
+if [ "$use_opencode" -eq 1 ]; then
+    [[ "${OPENCODE_SESSION_ID:-}" == ses_* ]] || { echo 'cmux-municate init: --opencode requires OPENCODE_SESSION_ID' >&2; exit 2; }
+    address="opencode:$OPENCODE_SESSION_ID"
+    harness="${harness:-opencode}"
+    route=api
+fi
+[ -n "$address" ] || { echo 'cmux-municate init: CMUX_SURFACE_ID is not set' >&2; exit 1; }
+AGENT_CONFIG_JSON_CACHE="$(agent_config_load_json warn)"
+if [ -n "$harness" ] && ! agent_harness_known "$harness"; then
+    echo "cmux-municate init: unknown Harness '$harness'" >&2
+    exit 2
+fi
+mkdir -p "$CMUX_MUNICATE_DIR"
+agent_operation_lock "$CMUX_MUNICATE_DIR/registry.lock"
+
+municate_initialize_registry
+if [ "$route" = api ]; then
+    agent_operation_unlock
+    name="$(CMUX_MUNICATE_REGISTER_SELF=1 CMUX_MUNICATE_TRUST_TARGET="$address" \
+        municate_register_target "$address" "$name" "$(jq -nc --arg h "$harness" '{harness:$h,route:"api",self:true}')")"
+else
+    name="$(municate_collision_name "$name" "$address")"
+    tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")"
+    trap 'rm -f "$tmp"; agent_operation_unlock' EXIT
+    jq --arg n "$name" --arg a "$address" --arg h "$harness" --argjson now "$(date +%s)" '
+        (.sessions | to_entries | map(select(.value == $a and .key != $n) | [.key])) as $aliases |
+        .sessions |= delpaths($aliases) | .meta |= ((. // {}) | delpaths($aliases)) |
+        (if .sessions[$n] != $a then del(.meta[$n]) else . end) |
+        .sessions[$n] = $a |
+        .meta[$n] += ({registered_at:(.meta[$n].registered_at // $now)} +
+            (if $h == "" then {} else {harness:$h,route:"cmux"} end))
+    ' "$CMUX_MUNICATE_SESSIONS_FILE" > "$tmp"
+    mv "$tmp" "$CMUX_MUNICATE_SESSIONS_FILE"
+fi
+printf 'cmux-municate init: %s -> %s\n' "$name" "$address"

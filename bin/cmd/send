@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+# cmux-municate send [bus options] <to> [type] [flags] <body...>
+# Append event(s) to the resolved bus and signal recipient(s) via cmux send.
+
+set -euo pipefail
+
+
+usage() {
+    cat >&2 <<EOF
+usage: cmux-municate send [--state-dir DIR] <to> [type] [flags] <body...> | --body-file PATH
+  to       agent name, session/surface address, comma-separated recipients, 'all', or 'user'
+  type     send (default) | ask | answer | block
+  --       start literal body after the recipient or options
+  --ref ID         parent event id (chains the thread)
+  --body-file PATH read body from a file, or - for stdin
+  --status STATUS  open | done | blocked (default: type-derived; answer is always done)
+
+prints new event id(s) on stdout, one per line
+EOF
+    municate_common_usage >&2
+    exit "${1:-2}"
+}
+
+municate_parse_message_options "$@"
+set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
+[ "${1:-}" != --help ] && [ "${1:-}" != -h ] || usage 0
+
+[ $# -ge 2 ] || usage
+
+to="$1"; shift
+case "$1" in
+    ask|send|answer|block) type="$1"; shift;;
+    *) type=send;;
+esac
+broadcast_requested=0
+[ "$to" = "all" ] && broadcast_requested=1
+case "$to" in *,*) broadcast_requested=1;; esac
+
+if [ "$broadcast_requested" -eq 1 ] && [ "$type" != "ask" ]; then
+    echo "cmux-municate send: broadcast is only supported for type 'ask'" >&2
+    exit 1
+fi
+
+if [ "$type" = block ] && [ "$to" != user ]; then
+    echo 'cmux-municate send: block must be addressed to user' >&2
+    exit 2
+fi
+
+ref=""
+status=""
+body_file=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --body-file) [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$body_file" ] || usage; body_file="$2"; shift 2;;
+        --ref)    [ "$#" -ge 2 ] && [ -n "$2" ] || usage; ref="$2"; shift 2;;
+        --status) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; status="$2"; shift 2;;
+        --)       shift; break;;
+        --*)      echo "cmux-municate send: unknown flag '$1'" >&2; exit 2;;
+        *)        break;;
+    esac
+done
+
+if [ -n "$body_file" ]; then
+    [ $# -eq 0 ] || usage
+else
+    [ $# -ge 1 ] || { echo "cmux-municate send: missing body" >&2; exit 2; }
+fi
+municate_prepare_body "$body_file" "$*"
+
+if [ -z "$status" ]; then
+    case "$type" in
+        ask) status="open";;
+        send|answer) status="done";;
+        block)       status="blocked";;
+    esac
+fi
+case "$status" in open|done|blocked) ;; *)
+    echo "cmux-municate send: invalid status '$status'" >&2; exit 2;;
+esac
+
+if [ "$type" = answer ]; then
+    [ -n "$ref" ] && [ "$status" = done ] || usage
+    answer_args=()
+    if [ -n "$body_file" ]; then
+        answer_args=(--body-file "${CMUX_MUNICATE_BODY_TEMP:-$body_file}")
+    else
+        answer_args=(-- "$*")
+    fi
+    CMUX_MUNICATE_ANSWER_RECIPIENT="$to" "$CMUX_MUNICATE_BIN" answer ${CMUX_MUNICATE_MESSAGE_OPTIONS[@]+"${CMUX_MUNICATE_MESSAGE_OPTIONS[@]}"} "$ref" "${answer_args[@]}"
+    exit
+fi
+
+municate_set_paths
+if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+    agent_opencode_cache_bin || true
+fi
+from="$(municate_ensure_caller)"
+
+if [ -n "$ref" ]; then
+    jq -Rer --arg ref "$ref" '
+        fromjson?
+        | select(type == "object" and .id == $ref)
+        | true
+    ' "$CMUX_MUNICATE_FILE" >/dev/null || {
+        echo "cmux-municate send: unknown --ref '$ref' — cannot append an orphan event" >&2
+        exit 1
+    }
+fi
+
+if [ "$to" = "all" ]; then
+    default_channel=0
+    [ "$CMUX_MUNICATE_DIR" != "$(municate_root)/default" ] || default_channel=1
+    recipients=$(jq -r --arg from "$from" --argjson default "$default_channel" '
+        . as $registry | .sessions | keys[] |
+        select(. != $from and ($default == 0 or ($registry.meta[.].caller == $from and $registry.meta[.].self != true)))
+    ' "$CMUX_MUNICATE_SESSIONS_FILE")
+elif [ "$to" = "user" ]; then
+    recipients="user"
+else
+    recipients=$(jq -nr --arg csv "$to" --arg from "$from" '
+        $csv
+        | split(",")
+        | map(gsub("^\\s+|\\s+$"; ""))
+        | map(select(length > 0 and . != $from))
+        | reduce .[] as $r ([]; if index($r) then . else . + [$r] end)
+        | .[]
+    ')
+fi
+
+trusted_target="${CMUX_MUNICATE_TRUST_TARGET:-}"
+if [ "$broadcast_requested" -ne 0 ] || [ "$type" != send ] || [ "$to" = user ]; then
+    trusted_target=""
+fi
+
+resolved=""
+while IFS= read -r recipient; do
+    [ -n "$recipient" ] || continue
+    if [ -n "$trusted_target" ] || [ "$to" = all ] ||
+        jq -e --arg n "$recipient" '.sessions | has($n)' "$CMUX_MUNICATE_SESSIONS_FILE" >/dev/null; then
+        # Spawn supplies a registry name, even when it resembles a direct SID.
+        :
+    elif [[ "$recipient" =~ ^ses_[a-z0-9]{8,28}$ ]] && [ -f "$CMUX_MUNICATE_ARCHIVE_FILE" ] &&
+        jq -e --arg n "$recipient" 'has($n)' "$CMUX_MUNICATE_ARCHIVE_FILE" >/dev/null; then
+        # Prefer an archived short name over the same spelling as a direct SID.
+        :
+    elif address="$(municate_parse_target "$recipient")"; then
+        if municate_is_opencode_target "$address"; then
+            agent_opencode_cache_bin || true
+        fi
+        recipient="$(CMUX_MUNICATE_TRUST_TARGET= municate_register_target "$address")"
+    elif [ "$?" -ne 1 ]; then
+        echo "cmux-municate send: could not resolve direct target '$recipient'" >&2
+        exit 1
+    fi
+    [ "$recipient" != "$from" ] || continue
+    if ! grep -qxF -- "$recipient" <<< "$resolved"; then
+        resolved="${resolved:+$resolved$'\n'}$recipient"
+    fi
+done <<< "$recipients"
+recipients="$resolved"
+
+[ -n "$recipients" ] || {
+    echo "cmux-municate send: no recipients after expanding '$to'" >&2
+    exit 1
+}
+
+if [ "$(printf '%s\n' "$recipients" | wc -l | tr -d ' ')" -gt 1 ] && [ -n "$ref" ]; then
+    echo "cmux-municate send: broadcast with --ref is not supported; reply to each thread separately" >&2
+    exit 1
+fi
+
+live=""
+checked_cmux=0
+reachable=""
+
+while IFS= read -r recipient; do
+    [ -n "$recipient" ] || continue
+    if [ "$recipient" = user ]; then reachable=user; continue; fi
+    target_address=$(jq -r --arg n "$recipient" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")
+    if [ -z "$target_address" ] && [ "$to" != all ]; then
+        revival=0
+        municate_revive "$recipient" || revival=$?
+        case "$revival" in
+            0) reachable="${reachable:+$reachable$'\n'}$recipient"; continue;;
+            2) echo "$AGENT_CMD: could not verify archived session '$recipient'" >&2; exit 1;;
+            3) exit 1;;
+        esac
+    fi
+    if [ -z "$target_address" ] && [ "$to" = all ]; then
+        echo "$AGENT_CMD: skipping removed recipient '$recipient'" >&2
+        continue
+    fi
+    [ -n "$target_address" ] || {
+        echo "cmux-municate send: unknown recipient '$recipient' in bus $CMUX_MUNICATE_DIR — known sessions:" >&2
+        jq -r '.sessions | keys[]' "$CMUX_MUNICATE_SESSIONS_FILE" | sed 's/^/  /' >&2
+        echo "cmux-municate send: ask them to run 'cmux-municate init $recipient' in their current pane" >&2
+        echo "cmux-municate send: do not use 'cmux send' as a fallback" >&2
+        exit 1
+    }
+    if [ -n "$trusted_target" ]; then
+        if [ "$target_address" != "$trusted_target" ]; then
+            echo "cmux-municate send: registration changed for '$recipient'; initial task was not sent" >&2
+            exit 1
+        fi
+        reachable="${reachable:+$reachable$'\n'}$recipient"
+        continue
+    fi
+    if municate_is_opencode_target "$target_address"; then
+        agent_opencode_cache_bin || true
+        if ! municate_wait_for_registration "$recipient" "$target_address"; then
+            [ "$to" = all ] && continue
+            exit 1
+        fi
+    elif [ "$checked_cmux" -eq 0 ]; then
+        if [ "$to" = all ]; then live=$(municate_live_surfaces confirmed) || live=""; else live=$(municate_live_surfaces); fi
+        checked_cmux=1
+    fi
+    if [ "$to" = all ] && ! municate_is_opencode_target "$target_address" && ! grep -qxF -- "$target_address" <<< "$live"; then
+        echo "$AGENT_CMD: skipping unreachable recipient '$recipient'" >&2
+        continue
+    fi
+    if ! municate_is_session_live "$target_address" "$live"; then
+        if [ "$to" = all ]; then
+            echo "$AGENT_CMD: skipping unreachable recipient '$recipient'" >&2
+            continue
+        fi
+        echo "cmux-municate send: recipient '$recipient' is not reachable" >&2
+        echo "cmux-municate send: ask them to run 'cmux-municate init $recipient' from their current pane" >&2
+        echo "cmux-municate send: do not use 'cmux send' as a fallback" >&2
+        exit 1
+    fi
+    reachable="${reachable:+$reachable$'\n'}$recipient"
+done <<EOF
+$recipients
+EOF
+recipients="$reachable"
+[ -n "$recipients" ] || exit 0
+
+ref_json='null'
+[ -n "$ref" ] && ref_json=$(jq -nc --arg r "$ref" '$r')
+
+delivery_failed=0
+initial_id="${CMUX_MUNICATE_INITIAL_EVENT_ID:-}"
+if [ -n "$initial_id" ] && { [[ ! "$initial_id" =~ ^[a-f0-9]{8}$ ]] || [ "$type" != send ] || [ "$broadcast_requested" -ne 0 ] || [ -n "$ref" ]; }; then
+    echo 'cmux-municate send: invalid initial send event' >&2
+    exit 2
+fi
+while IFS= read -r recipient; do
+    [ -n "$recipient" ] || continue
+    id="${initial_id:-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')}"
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    event=$(jq -nc \
+        --arg id "$id" \
+        --arg ts "$ts" \
+        --arg from "$from" \
+        --arg to "$recipient" \
+        --arg type "$type" \
+        --arg cwd "$PWD" \
+        --argjson ref "$ref_json" \
+        --arg status "$status" \
+        "${CMUX_MUNICATE_BODY_ARGS[@]}" \
+        '{id:$id,ts:$ts,from:$from,to:$to,type:$type,ref:$ref,status:$status,cwd:$cwd,body:$body}')
+
+    target_address=""
+    if [ -n "$trusted_target" ]; then
+        target_address=$(jq -r --arg n "$recipient" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")
+        if [ "$target_address" != "$trusted_target" ]; then
+            echo "cmux-municate send: registration changed for '$recipient'; initial task was not sent" >&2
+            exit 1
+        fi
+    fi
+    municate_append_event "$event" check-hops
+
+    if [ "$recipient" != "user" ] && [ -z "$initial_id" ]; then
+        context_target=""
+        if [ -z "$trusted_target" ]; then
+            target_address=$(jq -r --arg n "$recipient" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")
+        else
+            context_target="${CMUX_MUNICATE_TRUST_CONTEXT_DIR:-}"
+        fi
+        if ! CMUX_MUNICATE_TRUST_CONTEXT_DIR="$context_target" \
+            municate_deliver_session "$target_address" "new $type id=$id from=$from" "$event"; then
+            delivery_failed=1
+            echo "$id"
+            continue
+        fi
+    fi
+
+    [ "${CMUX_MUNICATE_QUIET_RECEIPT:-0}" = 1 ] || municate_receipt "$type" "$recipient" "$id" "$target_address"
+    echo "$id"
+done <<EOF
+$recipients
+EOF
+
+exit "$delivery_failed"

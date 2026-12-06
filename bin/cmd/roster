@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+# cmux-municate roster [--state-dir DIR] [--json] [--probe | name]
+# List the agents registered in the resolved bus and tell the caller, up front,
+# which one *they* are (resolved from CMUX_SURFACE_ID). Read-only.
+
+set -euo pipefail
+
+
+municate_parse_common "$@"
+if [ "${#CMUX_MUNICATE_REMAINING_ARGS[@]}" -gt 0 ]; then
+    set -- "${CMUX_MUNICATE_REMAINING_ARGS[@]}"
+else
+    set --
+fi
+
+json=0
+probe=0
+prune=0
+name=""
+usage() {
+    echo 'usage: cmux-municate roster [channel options] [--json] [--probe | --prune | name]' >&2
+    municate_common_usage >&2
+    exit 2
+}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) json=1;;
+        --probe) probe=1;;
+        --prune) prune=1; probe=1;;
+        --help|-h) municate_common_usage; exit 0;;
+        -*) usage;;
+        *) [ -z "$name" ] && [[ "$1" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || usage; name="$1";;
+    esac
+    shift
+done
+[ "$probe" -eq 0 ] || [ -z "$name" ] || usage
+[ -z "$name" ] || probe=1
+
+municate_set_paths
+my_address="${OPENCODE_SESSION_ID:+opencode:$OPENCODE_SESSION_ID}"
+my_address="${my_address:-${CMUX_SURFACE_ID:-}}"
+if [ ! -d "$CMUX_MUNICATE_DIR" ] || [ ! -f "$CMUX_MUNICATE_SESSIONS_FILE" ]; then
+    if [ "$json" -eq 1 ]; then
+        jq -nc --arg bus "$CMUX_MUNICATE_DIR" --arg address "$my_address" \
+            '{bus_dir:$bus, me:null, my_address:($address | select(length > 0) // null), sessions:[]}'
+    else
+        echo 'cmux-municate roster: no active sessions (run cmux-municate spawn directly)'
+    fi
+    exit 0
+fi
+
+me="$(municate_current_session)"
+
+targets=$(jq -c --arg name "$name" '.sessions | to_entries | map(select($name == "" or .key == $name))' "$CMUX_MUNICATE_SESSIONS_FILE")
+live_json='[]'
+cmux_unknown=0
+oc_status='{}'
+if [ "$probe" -eq 1 ]; then
+    if [ "$prune" -eq 1 ] || jq -e 'any(.[]; .value | startswith("opencode:") | not)' <<< "$targets" >/dev/null; then
+        if live=$(municate_live_surfaces confirmed); then
+            live_json=$(jq -Rs 'split("\n") | map(select(length > 0))' <<< "$live")
+        else
+            cmux_unknown=1
+        fi
+    fi
+    oc_targets=$(jq -r '[.[].value | select(startswith("opencode:"))] | unique[]' <<< "$targets")
+    if [ -n "$oc_targets" ]; then
+        agent_opencode_cache_bin || true
+        if ! cache="$(agent_opencode_api session.list 2>/dev/null | jq -ce '
+            .data | select(type == "array" and all(.[]; (.id | type) == "string" and (.time | type) == "object")) |
+            map({key:("opencode:" + .id),value:(if .time.archived == null then 0 else 1 end)}) | from_entries
+        ')"; then cache='{}'; fi
+        oc_status="$cache"
+        oc_targets="$(jq -nr --arg names "$oc_targets" --argjson cache "$cache" '
+            $names | split("\n")[] | select($cache[.] == null)
+        ')"
+    fi
+    if [ -n "$oc_targets" ]; then
+        # Each probe subshell emits one short line; limit CLI fan-out.
+        fallback="$(
+            pids=()
+            while IFS= read -r target; do
+                (
+                    status=0
+                    municate_opencode_session_alive "${target#opencode:}" || status=$?
+                    printf '%s\t%s\n' "$target" "$status"
+                ) &
+                pids+=("$!")
+                if [ "${#pids[@]}" -eq 12 ]; then
+                    wait "${pids[@]}"
+                    pids=()
+                fi
+            done <<< "$oc_targets"
+            wait
+        )"
+        oc_status=$(jq -Rn --argjson cache "$oc_status" '$cache + ([inputs | split("\t") | {(.[0]): (.[1] | tonumber)}] | add // {})' <<< "$fallback")
+    fi
+fi
+
+
+roster=$(jq -c --arg me "$me" --argjson targets "$targets" --argjson probe "$probe" --argjson live "$live_json" --argjson oc "$oc_status" --argjson cmux_unknown "$cmux_unknown" '
+    (.meta // {}) as $meta
+    | $targets
+    | map(($meta[.key] // null) as $m | {
+        name:    .key,
+        address: .value,
+         probed:  ($probe == 1),
+         live:    (.value as $s | if $probe == 0 then null elif $oc | has($s) then $oc[$s] == 0 else $live | index($s) != null end),
+        unknown: (.value as $s | $probe == 1 and ($oc[$s] == 2 or (($s | startswith("opencode:") | not) and $cmux_unknown == 1))),
+        route: (if .value | startswith("opencode:") then "api" else "cmux" end),
+        is_self: (.key == $me),
+        harness:    ($m.harness // null),
+        model:      ($m.model // null),
+        model_fallback: ($m.model_fallback == true),
+        caller: ($m.caller // null),
+        via: (if $m.harness then ($m.harness + (if ($m.model // "default") != "default" then ":" + $m.model else "" end)) else null end)
+      })
+    | sort_by((.is_self | not), .name)
+' "$CMUX_MUNICATE_SESSIONS_FILE")
+
+if [ "$prune" -eq 1 ]; then
+    dead="$(jq -c 'map(select(.live == false and .unknown == false))' <<< "$roster")"
+    if [ "$dead" != '[]' ]; then
+        agent_registry_update --argjson dead "$dead" '
+            reduce $dead[] as $d (.;
+                if .sessions[$d.name] == $d.address then del(.sessions[$d.name], .meta[$d.name]) else . end)
+        '
+        roster="$(jq -c 'map(select(.live or .unknown))' <<< "$roster")"
+    fi
+fi
+
+if [ "$json" -eq 1 ]; then
+    jq -nc --arg bus "$CMUX_MUNICATE_DIR" --arg me "$me" \
+        --arg mysurf "$my_address" --argjson roster "$roster" \
+        '{bus_dir:$bus, me:(if $me=="" then null else $me end),
+          my_address:(if $mysurf=="" then null else $mysurf end), sessions:$roster}'
+    exit 0
+fi
+
+printf 'cmux-municate roster: bus %s\n' "${CMUX_MUNICATE_DIR/#$HOME/~}"
+if [ -n "$me" ]; then
+    echo "cmux-municate roster: you are '$me'"
+elif [ -n "$my_address" ]; then
+    echo "cmux-municate roster: you are NOT registered in this bus — run 'cmux-municate init <your_name>'"
+else
+    echo "cmux-municate roster: CMUX_SURFACE_ID not set — cannot tell which agent you are"
+fi
+echo
+
+count=$(printf '%s' "$roster" | jq 'length')
+if [ "$count" -eq 0 ]; then
+    if [ -n "$name" ]; then
+        printf "cmux-municate roster: no agent registered as '%s'\n" "$name"
+    else
+        echo 'cmux-municate roster: no active sessions (run cmux-municate spawn directly)'
+    fi
+    exit 0
+fi
+
+echo 'SESSION STATUS VIA ADDRESS'
+jq -r '.[] |
+    [.name,
+     (if .is_self then "(you)" else empty end),
+     (if .probed | not then "unchecked" elif .live then "live" elif .unknown then "unknown" else "stale" end),
+     (.via // empty),
+     (if .model_fallback then "[fallback]" else empty end),
+     (if .address | startswith("opencode:") then .address | ltrimstr("opencode:") else .address end)
+    ] | join(" ")' <<< "$roster"

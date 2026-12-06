@@ -1,0 +1,47 @@
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    name: Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install jq
+        shell: bash
+        run: |
+          if ! command -v jq >/dev/null 2>&1; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              sudo apt-get update
+              sudo apt-get install -y jq
+            elif [ "$RUNNER_OS" = "macOS" ]; then
+              brew install jq
+            else
+              echo "Unsupported runner OS: $RUNNER_OS" >&2
+              exit 1
+            fi
+          fi
+          jq --version
+
+      - name: Syntax check
+        shell: bash
+        run: |
+          for file in bin/cmux-municate bin/lib/*.sh bin/cmd/* bin/drivers/*.sh install.sh tests/*.sh; do
+            bash -n "$file"
+          done
+
+      - name: Run smoke tests
+        shell: bash
+        run: CMUX_MUNICATE_NO_ASYNC_NOTIFY=1 bash tests/run.sh

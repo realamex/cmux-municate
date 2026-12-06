@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+municate_parse_common "$@"
+case "${CMUX_MUNICATE_REMAINING_ARGS[0]:-}" in
+    -h|--help) echo 'usage: cmux-municate config'; exit 0;;
+    '') ;;
+    *) exit 2;;
+esac
+config="$(agent_config_load_json warn)"
+jq --arg config_file "$(agent_config_file)" '{config_file:$config_file} + .' <<< "$config"

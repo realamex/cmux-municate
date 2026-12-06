@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+set -euo pipefail
+
+
+usage() {
+    echo 'usage: cmux-municate ask [bus options] <to> [--ref ID] <body...> | --body-file PATH'
+    municate_common_usage
+}
+
+municate_parse_message_options "$@"
+set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
+
+case "${1:-}" in
+    -h|--help) usage; exit 0;;
+    '') usage >&2; exit 2;;
+esac
+to="$1"; shift
+
+exec "$CMUX_MUNICATE_BIN" send ${CMUX_MUNICATE_MESSAGE_OPTIONS[@]+"${CMUX_MUNICATE_MESSAGE_OPTIONS[@]}"} -- "$to" ask "$@"

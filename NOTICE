@@ -1,0 +1,8 @@
+cmux-municate
+Copyright 2026 realamex
+
+Derived from 0xNekr/cmux-bus at commit 1527498, licensed under Apache-2.0.
+Copyright 2026 0xNekr
+
+Changes include the single CLI entry point, machine-wide channels, registry
+pruning and revival, harness integrations, installers, and documentation.

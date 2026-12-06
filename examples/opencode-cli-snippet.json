@@ -1,0 +1,4 @@
+{
+  "tabs": { "mode": "on" },
+  "plugins": ["./tui-plugins/cmux-municate-ui"]
+}

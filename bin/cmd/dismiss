@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+# cmux-municate dismiss [bus options] [--keep-pane] [--delete-session] [--force] \
+#   (<name> | --all-spawned | --all-in-channel)
+#
+# Tear down spawned sessions: close their cmux panes/workspaces (or optionally
+# delete OpenCode sessions with --delete-session) and remove them from
+# sessions.json. The inverse of cmux-municate spawn.
+#
+#   cmux-municate dismiss <name>         dismiss one session
+#   cmux-municate dismiss --all-spawned  dismiss this caller's spawned sessions
+
+set -euo pipefail
+
+
+usage() {
+    echo 'usage: cmux-municate dismiss [channel options] [--keep-pane] [--delete-session] [--force] (<name> | --all-spawned | --all-in-channel)'
+    municate_common_usage
+}
+municate_parse_common "$@"
+set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
+name="" all=0 all_in_channel=0 keep_pane=0 delete_session=0 force=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0;;
+        --keep-pane) keep_pane=1;;
+        --delete-session) delete_session=1;;
+        --force) force=1;;
+        --all-spawned) all=1;;
+        --all-in-channel) all=1; all_in_channel=1;;
+        -*) usage >&2; exit 2;;
+        *) [ -z "$name" ] || exit 2; name="$1";;
+    esac
+    shift
+done
+if [ "$all" -eq 1 ]; then [ -z "$name" ] || exit 2; else [ -n "$name" ] || exit 2; fi
+municate_set_paths
+municate_need_existing
+municate_need_sessions
+me="$(municate_current_session)"
+spawned_sessions() {
+    jq -r --arg me "$me" --argjson all "$all_in_channel" '
+        (.meta // {}) | to_entries[] |
+        select(.value.caller != null and .value.self != true and ($all == 1 or .value.caller == $me)) | .key
+    ' "$CMUX_MUNICATE_SESSIONS_FILE"
+}
+dismiss_one() (
+    local name="$1" address note
+    AGENT_OPERATION_LOCKS=() AGENT_OPERATION_OWNER=""
+    agent_operation_lock "$CMUX_MUNICATE_DIR/$name.spawn.lock" || return 1
+    if [ "$all" -eq 1 ] && ! jq -e --arg n "$name" --arg me "$me" --argjson all "$all_in_channel" '
+        .meta[$n] | .caller != null and .self != true and ($all == 1 or .caller == $me)
+    ' "$CMUX_MUNICATE_SESSIONS_FILE" >/dev/null; then return 0; fi
+    address="$(jq -er --arg n "$name" '.sessions[$n]' "$CMUX_MUNICATE_SESSIONS_FILE")" || {
+        echo "cmux-municate dismiss: '$name' is not registered" >&2; return 1;
+    }
+    if municate_is_opencode_target "$address"; then
+        note="$(opencode_dismiss "$address" "$delete_session")" || return 1
+    else
+        note="$(generic_dismiss "$address" "$keep_pane")" || return 1
+    fi
+    agent_registry_update --arg n "$name" --arg a "$address" '
+        if .sessions[$n] == $a then del(.sessions[$n], .meta[$n]) else . end' || return 1
+    printf 'cmux-municate dismiss: dismissed %s — %s\n' "$name" "$note"
+)
+if [ "$all" -eq 1 ]; then
+    [ "$all_in_channel" -eq 1 ] || [ -n "$me" ] || { echo "$AGENT_CMD: cannot identify caller for --all-spawned" >&2; exit 1; }
+    names="$(spawned_sessions)"
+    while IFS= read -r name; do
+        [ -n "$name" ] && [ "$name" != "$me" ] || continue
+        dismiss_one "$name"
+    done <<< "$names"
+else
+    [ "$name" != "$me" ] || [ "$force" -eq 1 ] || { echo 'cmux-municate dismiss: refusing to dismiss yourself (use --force)' >&2; exit 1; }
+    dismiss_one "$name"
+fi
+municate_prune_after_dismiss

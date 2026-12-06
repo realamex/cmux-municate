@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+set -euo pipefail
+
+
+municate_parse_message_options "$@"
+set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
+
+usage() {
+    echo 'usage: cmux-municate answer [--state-dir DIR] <id> [body... | --body-file PATH]'
+    municate_common_usage
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0;;
+    '') usage >&2; exit 2;;
+esac
+ref="$1"; shift
+body_file=""
+if [ "${1:-}" = -- ]; then
+    shift
+elif [ "${1:-}" = --body-file ]; then
+    [ $# -eq 2 ] && [ -n "$2" ] || { echo "cmux-municate answer: --body-file requires a path and replaces the body" >&2; exit 2; }
+    body_file="$2"
+    shift 2
+fi
+municate_prepare_body "$body_file" "${*:-answer}"
+municate_set_paths
+municate_need_existing
+municate_need_sessions
+from="$(municate_current_session)"
+[ -n "$from" ] || { echo "cmux-municate answer: this session is not registered — run 'cmux-municate init <your_name>' first" >&2; exit 1; }
+root_event=$(jq -Rsr --arg ref "$ref" '
+  def root($m;$e): if $e.ref==null then $e.id else root($m;$m[$e.ref]) end;
+  split("\n") | map(fromjson?) |
+  map(select(type=="object" and .id)) as $events | ($events|map({key:.id,value:.})|from_entries) as $m |
+  if $m[$ref]==null then null else $m[root($m;$m[$ref])] end
+' "$CMUX_MUNICATE_FILE")
+[ "$root_event" != null ] && [ -n "$root_event" ] || { echo "cmux-municate answer: unknown event id '$ref'" >&2; exit 1; }
+root=$(printf '%s' "$root_event" | jq -r .id)
+rfrom=$(jq -r .from <<< "$root_event")
+rto=$(jq -r .to <<< "$root_event")
+case "$from" in
+    "$rfrom") to="$rto";;
+    "$rto") to="$rfrom";;
+    *) echo 'cmux-municate answer: this session is not a participant in the root thread' >&2; exit 1;;
+esac
+if [ "$to" != user ] && ! jq -e --arg n "$to" '.sessions | has($n)' "$CMUX_MUNICATE_SESSIONS_FILE" >/dev/null; then
+    revival=0
+    municate_revive "$to" || revival=$?
+    case "$revival" in
+        2) echo "$AGENT_CMD: could not verify archived session '$to'" >&2; exit 1;;
+        3) exit 1;;
+    esac
+fi
+if [ -n "${CMUX_MUNICATE_ANSWER_RECIPIENT:-}" ]; then
+    expected="$CMUX_MUNICATE_ANSWER_RECIPIENT"
+    if [ "$expected" != "$to" ]; then
+        address="$(municate_parse_target "$expected")" || address=""
+        registered="$(jq -r --arg n "$to" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
+        if [ -n "$address" ] && ! municate_is_opencode_target "$address"; then
+            address="$(municate_cmux_terminal "$address" | jq -r '.id')" || address=""
+        fi
+        [ -n "$address" ] && [ "$registered" = "$address" ] || {
+            echo "cmux-municate answer: recipient must be the root thread counterparty '$to'" >&2; exit 2;
+        }
+    fi
+fi
+id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n'); ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+event=$(jq -nc --arg id "$id" --arg ts "$ts" --arg from "$from" --arg to "$to" --arg ref "$root" --arg cwd "$PWD" "${CMUX_MUNICATE_BODY_ARGS[@]}" \
+  '{id:$id,ts:$ts,from:$from,to:$to,type:"answer",ref:$ref,status:"done",cwd:$cwd,body:$body}')
+duplicate="$(municate_append_event "$event" dedupe-answer)"
+target_address=$(jq -r --arg n "$to" '.sessions[$n]//empty' "$CMUX_MUNICATE_SESSIONS_FILE")
+if [ -n "$duplicate" ]; then
+  municate_receipt answer "$to" "$duplicate" "$target_address" ' duplicate'
+  echo "$duplicate"
+  exit 0
+fi
+delivery_failed=0
+if [ "$to" != user ] && [ -n "$target_address" ]; then
+  municate_deliver_session "$target_address" "new answer id=$id from=$from" "$event" || delivery_failed=1
+fi
+[ "$delivery_failed" -ne 0 ] || municate_receipt answer "$to" "$id" "$target_address"
+echo "$id"
+exit "$delivery_failed"

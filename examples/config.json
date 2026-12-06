@@ -1,0 +1,12 @@
+{
+  "default_role": "exec",
+  "roles": {
+    "exec": { "default_harness": "opencode" },
+    "plan": { "default_harness": "opencode" }
+  },
+  "harness_info": {
+    "opencode": { "launch": "opencode" },
+    "agy": { "launch": "agy" },
+    "claude": { "launch": "claude" }
+  }
+}

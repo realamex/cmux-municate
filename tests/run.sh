@@ -1,0 +1,569 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+export HOME="$scratch/home" XDG_STATE_HOME="$scratch/state" XDG_CONFIG_HOME="$scratch/config"
+export CMUX_MUNICATE_CONFIG_FILE="$scratch/config.json"
+export API_LOG="$scratch/api" PASTE_LOG="$scratch/paste" WORKSPACE_LOG="$scratch/workspace"
+export CMUX_LOG="$scratch/cmux-log"
+export CMUX_WORKSPACE_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+export CMUX_SURFACE_ID=11111111-1111-1111-1111-111111111111
+export CALLEE=22222222-2222-2222-2222-222222222222
+export CALLEE_2=33333333-3333-3333-3333-333333333333
+export DIRECT=44444444-4444-4444-4444-444444444444
+export CHILD_WORKSPACE=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
+export AGENT_SPAWN_SETTLE=0 CMUX_MUNICATE_NO_ASYNC_NOTIFY="${CMUX_MUNICATE_NO_ASYNC_NOTIFY:-1}"
+unset CMUX_MUNICATE_STATE_DIR CMUX_MUNICATE_CHANNEL OPENCODE_SESSION_ID AGENT_OPENCODE_BIN_CACHE
+mkdir -p "$HOME" "$scratch/bin" "$scratch/work"
+mkdir -p "$XDG_CONFIG_HOME/opencode"
+export OPENCODE_CONFIG_DIR="$XDG_CONFIG_HOME/opencode"
+printf '%s\n' '{"plugins":[{"package":"fixture/prompt-toolbar","options":{"presets":[{"id":"exec","plan":{"providerID":"fixture","modelID":"default"}}]}}]}' > "$OPENCODE_CONFIG_DIR/cli.json"
+export PATH="$scratch/bin:$repo/bin:$PATH"
+export BUS="$XDG_STATE_HOME/cmux-municate/default"
+cat > "$scratch/bin/cmux" <<'CMUX'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CMUX_LOG"
+case "$1" in
+    rpc)
+        child=""; [ ! -s "$WORKSPACE_LOG" ] || child="$CHILD_WORKSPACE"
+        jq -nc --arg ws "$CMUX_WORKSPACE_ID" --arg child "$child" --arg tty "${OPENCODE_TEST_TTY:-}" --arg a 11111111-1111-1111-1111-111111111111 \
+            --arg b "$CALLEE" --arg c "$CALLEE_2" --arg d "$DIRECT" '
+            {windows:[{workspaces:([{id:$ws,ref:"workspace:1",title:"fixture",panes:[{surfaces:
+                ([$a,$b,$c,$d] | to_entries | map({id:.value,ref:("surface:"+((.key+1)|tostring)),type:"terminal"} +
+                    (if .key == 0 and $tty != "" then {tty:$tty} else {} end)) |
+                 map(select($child == "" or .id != $c)))}]}] +
+                 (if $child == "" then [] else [{id:$child,ref:"workspace:2",title:"child",panes:[{surfaces:[{id:$c,ref:"surface:3",type:"terminal"}]}]}] end))}]}'
+        ;;
+    identify) echo '{"caller":{"pane_ref":"pane:1"}}';;
+    new-surface|new-split) echo surface:3;;
+    new-workspace) printf '%s\n' "$@" > "$WORKSPACE_LOG"; echo workspace:2;;
+    paste) jq -nc --arg address "$3" --arg text "${@: -1}" '{address:$address,text:$text}' >> "$PASTE_LOG"; echo OK;;
+    read-screen)
+        if [ "${AGY_DIALOG:-0}" = 1 ]; then echo '[cmux:dialog]'; fi
+        printf '%s\n' '──────────' '> ' '──────────' 'auto · ready'
+        ;;
+    close-surface)
+        if [ "${CLOSE_LAST_SURFACE:-0}" = 1 ]; then
+            echo 'invalid_state: Cannot close the last surface' >&2
+            exit 1
+        fi
+        ;;
+    close-workspace)
+        if [ "${FAIL_CLOSE_WORKSPACE:-0}" = 1 ]; then
+            echo 'Error: confirmation_required: workspace busy' >&2
+            exit 1
+        fi
+        printf '%s\n' "$@" > "$WORKSPACE_LOG"
+        ;;
+    rename-tab|set-status|clear-status|notify) :;;
+    *) exit 1;;
+esac
+CMUX
+cat > "$scratch/bin/opencode" <<'OC'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = api ]; action="$2"; shift 2
+sid="" payload=null
+while [ "$#" -gt 0 ]; do
+    case "$1" in --param) case "$2" in sessionID=*) sid="${2#sessionID=}";; esac;; --data) payload="$2";; esac
+    shift 2
+done
+jq -nc --arg action "$action" --arg sid "$sid" --argjson payload "$payload" '{action:$action,sid:$sid,payload:$payload}' >> "$API_LOG"
+case "$action" in
+    session.create) jq -nc --arg sid "${FAKE_CREATED:-ses_callee123456}" '{data:{id:$sid}}';;
+    session.list) if [ -n "${FAKE_SESSIONS:-}" ]; then printf '%s\n' "$FAKE_SESSIONS"; else echo '{"data":[]}'; fi;;
+    session.get)
+        if [ "${TRACK_PROBES:-0}" = 1 ]; then
+            sleep 1
+            printf '%s\n' '{"action":"probe.finished"}' >> "$API_LOG"
+        fi
+        case "$sid" in
+            ses_dead*) echo 'HTTP 404 Not Found'; exit 1;;
+            ses_unknown*) printf '%s\n' '{"unexpected":true}'; exit 0;;
+        esac
+        jq -nc --arg sid "$sid" '{data:{id:$sid,title:$sid,time:{}}}'
+        ;;
+    experimental.session.instructions.entry.put)
+        [ ! -d "$BUS/registry.lock" ] || exit 8
+        [ "${FAIL_CONTEXT:-0}" = 0 ] || exit 9
+        ;;
+    experimental.session.instructions.entry.list) jq -nc --arg bus "${FAKE_CONTEXT:-$BUS}" '{data:[{key:"cmux-municate",value:{bus_dir:$bus}}]}';;
+    session.prompt|session.remove) :;;
+    *) exit 2;;
+esac
+OC
+cat > "$scratch/bin/agy" <<'AGY'
+#!/usr/bin/env bash
+case "$1" in
+    models) printf 'available\tAvailable\nfamily-medium\tFamily (Medium)\n';;
+    -i) printf '%s' "$2" > "$INITIAL_PROMPT_LOG";;
+    *) exit 2;;
+esac
+AGY
+cat > "$scratch/bin/ps" <<'PS'
+#!/usr/bin/env bash
+if [ -z "${OPENCODE_TEST_TTY:-}" ]; then exec /bin/ps "$@"; fi
+[ "$*" = '-eo pid=,tty=,args=' ] || exit 2
+printf '123 %s opencode --session ses_existing %s\n' "$OPENCODE_TEST_TTY" "$HOME"
+PS
+chmod +x "$scratch/bin/"*
+ln -s "$repo/bin/cmux-municate" "$scratch/bin/init-via-link"
+fail() { echo "not ok - $*" >&2; exit 1; }
+expect_exit() {
+    local expected="$1" actual=0; shift
+    "$@" > "$scratch/error" 2>&1 || actual=$?
+    [ "$expected" = "$actual" ] || { cat "$scratch/error"; fail "expected $expected, got $actual: $*"; }
+}
+for subcommand in spawn ask answer send roster dismiss inbox thread init config; do
+    cmux-municate "$subcommand" --help >/dev/null 2>&1 || fail "help failed for $subcommand"
+done
+cd "$scratch/work"
+git init -q
+init-via-link init caller >/dev/null
+CMUX_SURFACE_ID="$CALLEE" cmux-municate init --no-files callee >/dev/null
+[ -z "$(git status --porcelain --untracked-files=all)" ] && [ ! -e .agents ] && [ ! -e AGENTS.md ] && [ ! -e .gitignore ] || fail 'default init touched repository'
+cmux-municate --channel isolated init isolated >/dev/null
+cmux-municate init --state-dir "$scratch/explicit" explicit >/dev/null
+[ -f "$scratch/explicit/sessions.json" ] && [ -f "$XDG_STATE_HOME/cmux-municate/channels/isolated/sessions.json" ]
+CMUX_WORKSPACE_ID="$CHILD_WORKSPACE" cmux-municate roster --json | jq -e --arg bus "$BUS" '.bus_dir == $bus' >/dev/null
+echo 'ok - single entry, global channel, named channel and explicit state directory'
+
+ask="$(cmux-municate ask callee -- '--review')"
+CMUX_SURFACE_ID="$CALLEE" cmux-municate inbox --json | jq -e --arg id "$ask" 'length == 1 and .[0].last.id == $id' >/dev/null
+expect_exit 2 env CMUX_SURFACE_ID="$CALLEE" cmux-municate send user answer --ref "$ask" wrong
+answer="$(CMUX_SURFACE_ID="$CALLEE" cmux-municate send caller answer --ref "$ask" -- '--accepted')"
+[ "$(CMUX_SURFACE_ID="$CALLEE" cmux-municate answer "$answer" repeated)" = "$answer" ]
+CMUX_SURFACE_ID="$CALLEE" cmux-municate inbox --json | jq -e 'length == 0' >/dev/null
+cmux-municate thread --json "$answer" | jq -e 'map(.type) == ["ask","answer"] and .[0].body == "--review" and .[1].body == "--accepted"' >/dev/null
+cmux-municate send callee send 'short note' >/dev/null
+cmux-municate send user block 'needs human' >/dev/null
+jq -se 'map([.type,.status]) == [["ask","open"],["answer","done"],["send","done"],["block","blocked"]] and all(.[]; keys == ["body","cwd","from","id","ref","status","to","ts","type"])' "$BUS/bus.jsonl" >/dev/null
+race_id="$(cmux-municate ask callee 'concurrent reply')"
+CMUX_SURFACE_ID="$CALLEE" cmux-municate answer "$race_id" first > "$scratch/answer-1" &
+first=$!
+CMUX_SURFACE_ID="$CALLEE" cmux-municate answer "$race_id" second > "$scratch/answer-2" &
+second=$!
+wait "$first" "$second"
+cmp "$scratch/answer-1" "$scratch/answer-2"
+jq -se --arg id "$race_id" '[.[] | select(.type == "answer" and .ref == $id)] | length == 1' "$BUS/bus.jsonl" >/dev/null
+echo 'ok - native event schema, answer routing, dedupe, inbox and thread'
+
+long="$(printf '中%.0s' {1..80})"
+long_id="$(cmux-municate send callee send "$long")"
+jq -se --arg id "$long_id" '[.[]|select(.text|contains($id))][0].text | split("\n") | length == 3 and (.[1]|length)==51 and (.[2]|contains("完整正文"))' "$PASTE_LOG" >/dev/null
+[ "$(cat "$BUS/messages/$long_id.md")" = "$long" ]
+jq -se 'any(.[]; .text | endswith("\nshort note"))' "$PASTE_LOG" >/dev/null
+
+touch "$scratch/harnesses.json" "$scratch/profiles.json"
+cmux-municate config 2> "$scratch/config-warning" | jq -e --arg file "$CMUX_MUNICATE_CONFIG_FILE" '
+    .config_file == $file and .default_role == "exec" and
+    (.harness_info | keys == ["agy","claude","codex","opencode","opencode-pane"])
+' >/dev/null
+[ "$(grep -c 'legacy harnesses.json or profiles.json' "$scratch/config-warning")" -eq 1 ]
+printf '%s\n' '{bad JSON' > "$CMUX_MUNICATE_CONFIG_FILE"
+expect_exit 1 cmux-municate config
+grep -Fq "invalid JSON config: $CMUX_MUNICATE_CONFIG_FILE" "$scratch/error"
+expect_exit 1 cmux-municate spawn invalid-config
+expect_exit 1 cmux-municate init invalid-config
+
+# Portable defaults contain no OpenCode models; inject inherited model fields to
+# exercise normalization of both forms without adding production-only defaults.
+(
+    AGENT_CMD='config fixture' AGENT_BIN_DIR="$repo/bin"
+    . "$AGENT_BIN_DIR/lib/core.sh"
+    agent_config_builtin() {
+        jq -n '{default_role:"exec", roles:{
+            exec:{default_harness:"opencode",harnesses:{opencode:{models:{plan:"fixture/old",build:"fixture/build"},effort:"low"}}},
+            plan:{harnesses:{opencode:{model:"fixture/old"}}}
+        }, harness_info:{
+            opencode:{launch:"opencode",default_models:{plan:"fixture/old",build:"fixture/build"}},
+            other:{default_model:"fixture/old"}
+        }}'
+    }
+    printf '%s\n' '{"roles":{"exec":{"harnesses":{"opencode":{"model":"fixture/only","toolbar_preset":null}}},"plan":{"harnesses":{"opencode":{"models":{"plan":"fixture/new"}}}}},"harness_info":{"opencode":{"default_model":"fixture/only"},"other":{"default_models":{"plan":"fixture/new"}}}}' > "$CMUX_MUNICATE_CONFIG_FILE"
+    agent_config_load_json | jq -e '
+        .roles.exec.default_harness == "opencode" and
+        .roles.exec.harnesses.opencode == {model:"fixture/only",effort:"low",toolbar_preset:null} and
+        .roles.plan.harnesses.opencode == {models:{plan:"fixture/new"}} and
+        .harness_info.opencode == {launch:"opencode",default_model:"fixture/only"} and
+        .harness_info.other == {default_models:{plan:"fixture/new"}}
+    ' >/dev/null
+)
+printf '%s\n' '{"default_role":"Team.exec","roles":{"Team.exec":{"default_harness":"custom"},"unavailable":{"default_harness":"not-installed"}},"harness_info":{"custom":{"driver":"generic","route":"cmux","launch":"fixture-cli --fixed","default_model":"custom-model","model_flag":"--engine","initial_prompt_style":"paste"},"not-installed":{"launch":"missing-municate-fixture"},"agy":{"default_model":"missing"}}}' > "$CMUX_MUNICATE_CONFIG_FILE"
+cmux-municate config 2> "$scratch/config-warning" | jq -e '
+    .roles["Team.exec"].default_harness == "custom" and .roles.exec.default_harness == "opencode" and
+    .harness_info.agy.default_model == "missing" and .harness_info.agy.placement == "workspace"
+' >/dev/null
+[ ! -s "$scratch/config-warning" ]
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$scratch/bin/fixture-cli"
+chmod +x "$scratch/bin/fixture-cli"
+expect_exit 2 cmux-municate spawn --as opencode --route cmux invalid
+grep -q opencode-pane "$scratch/error"
+expect_exit 2 cmux-municate spawn --as custom Invalid
+expect_exit 2 cmux-municate spawn --as custom --dir diagonal invalid-dir
+expect_exit 2 cmux-municate spawn --as custom --ready-timeout soon invalid-timeout
+expect_exit 2 cmux-municate spawn --role 'bad role' invalid-role
+expect_exit 2 cmux-municate send callee send --unknown-flag 'test message'
+expect_exit 2 cmux-municate send callee send --status invalid 'test message'
+echo 'ok - invalid spawn and send arguments exit 2'
+cmux_calls="$(wc -l < "$CMUX_LOG")"
+expect_exit 1 cmux-municate spawn --role unavailable unavailable-callee
+grep -q "Harness 'not-installed' is not installed" "$scratch/error"
+grep -qx '  custom' "$scratch/error"
+grep -q -- '--as <harness>' "$scratch/error"
+grep -Fq ".roles[\"unavailable\"].default_harness in $CMUX_MUNICATE_CONFIG_FILE" "$scratch/error"
+[ "$(wc -l < "$CMUX_LOG")" = "$cmux_calls" ] && [ ! -e "$BUS/unavailable-callee.spawn.lock" ]
+cmux-municate spawn --task '--scope' custom-callee
+jq -e '.meta["custom-callee"] | .harness == "custom" and .caller == "caller" and .route == "cmux"' "$BUS/sessions.json" >/dev/null
+jq -se 'any(.[]; .text | contains("fixture-cli --fixed --engine custom-model")) and any(.[]; .text | endswith("\n--scope"))' "$PASTE_LOG" >/dev/null
+cmux-municate dismiss --keep-pane custom-callee >/dev/null
+cmux-municate spawn --profile=Team.exec --no-say legacy-callee >/dev/null
+jq -e '.meta["legacy-callee"].harness == "custom"' "$BUS/sessions.json" >/dev/null
+cmux-municate dismiss --keep-pane legacy-callee >/dev/null
+echo 'ok - single config merge, legacy reminder and alias, default role, missing Harness and generic dispatch'
+
+: > "$API_LOG"
+WORKSPACE_LOG="$scratch/oc-workspace" cmux-municate spawn --as opencode --role exec --model fixture/model --task '--api task' oc-callee
+jq -se --arg home "$(cd "$HOME" && pwd -P)" 'map(.action) == ["session.create","experimental.session.instructions.entry.put","session.prompt"] and
+    .[0].payload.location.directory == $home and
+    .[0].payload.agent == "plan" and .[0].payload.metadata["cmux-municate"].route == "api" and
+    .[0].payload.metadata["cmux-municate"].profile == null and .[1].payload.value.route == "api" and
+    (.[2].payload.text | endswith("\n\n--api task")) and .[2].payload.delivery == "queue"' "$API_LOG" >/dev/null
+diff -u <(printf '%s\n' new-workspace --name OpenCode --cwd "$(cd "$HOME" && pwd -P)" --focus false --command \
+    "$(printf '%q --session %q' "$scratch/bin/opencode" ses_callee123456)") "$scratch/oc-workspace"
+WORKSPACE_LOG="$scratch/oc-reuse" OPENCODE_TEST_TTY=ttys999 FAKE_CREATED=ses_reuse123456 \
+    cmux-municate spawn --as opencode --no-say oc-reuse >/dev/null
+[ ! -e "$scratch/oc-reuse" ] || fail 'created a workspace despite a matching OpenCode TUI'
+cmux-municate dismiss --delete-session oc-reuse >/dev/null
+echo 'ok - OpenCode home location, isolated fallback workspace and live TUI reuse'
+: > "$API_LOG"
+cmux-municate roster --json | jq -e --arg a "$CMUX_SURFACE_ID" '.my_address == $a and any(.sessions[]; .name == "oc-callee" and .route == "api" and .address == "opencode:ses_callee123456" and .harness == "opencode" and .caller == "caller" and .live == null)' >/dev/null
+[ ! -s "$API_LOG" ]
+cmux-municate roster --json oc-callee | jq -e '.sessions | length == 1 and .[0].live' >/dev/null
+jq -se 'map(.action) == ["session.list","session.get"]' "$API_LOG" >/dev/null
+CMUX_MUNICATE_INLINE_MAX_BYTES=1 cmux-municate send oc-callee send "$long" >/dev/null
+jq -se 'last | .payload.text | split("\n") | length == 3 and (.[1]|length)==51' "$API_LOG" >/dev/null
+expect_exit 1 env WORKSPACE_LOG="$scratch/oc-failed-workspace" FAKE_CREATED=ses_bad123456 FAIL_CONTEXT=1 cmux-municate spawn --as opencode --no-say bad-callee
+jq -e '.sessions["bad-callee"] == null and .meta["bad-callee"] == null' "$BUS/sessions.json" >/dev/null
+OPENCODE_SESSION_ID=ses_self123456 CMUX_MUNICATE_STATE_DIR="$BUS" cmux-municate send user block self >/dev/null
+jq -e '.meta.ses_self123456 // (.meta | to_entries[] | .value | select(.self == true)) | .harness == "opencode" and .route == "api"' "$BUS/sessions.json" >/dev/null
+cmux-municate send ses_direct123456 send direct >/dev/null
+cmux-municate send opencode:ses_delegated123456 send delegated >/dev/null
+cmux-municate send surface:4 send pane >/dev/null
+jq -e '[.sessions[]] | index("opencode:ses_direct123456") != null and index("opencode:ses_delegated123456") != null' "$BUS/sessions.json" >/dev/null
+snapshot="$HOME/Library/Application Support/cmux/session-com.cmuxterm.app.json"
+mkdir -p "${snapshot%/*}"
+jq -nc --arg ws "$CMUX_WORKSPACE_ID" --arg pane "$DIRECT" --arg focused "$DIRECT" '
+    {windows:[{tabManager:{workspaces:[{workspaceId:$ws,stableId:"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+        focusedPanelId:$focused,panels:[{id:$pane,stableSurfaceId:"dddddddd-dddd-dddd-dddd-dddddddddddd"}]}]}}]}' > "$snapshot"
+for address in "$DIRECT" cmux://surface/dddddddd-dddd-dddd-dddd-dddddddddddd cmux://workspace/eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee; do
+    cmux-municate send "$address" send 'same terminal' >/dev/null
+done
+jq -se '[.[] | select(.body == "same terminal") | .to] == ["fixture","fixture","fixture"]' "$BUS/bus.jsonl" >/dev/null
+jq '.sessions += {probe1:"opencode:ses_probe123451",probe2:"opencode:ses_probe123452",probe3:"opencode:ses_probe123453"}' "$BUS/sessions.json" > "$scratch/registry"
+mv "$scratch/registry" "$BUS/sessions.json"
+: > "$API_LOG"
+TRACK_PROBES=1 cmux-municate roster --probe --json | jq -e 'all(.sessions[]; .live == true)' >/dev/null
+jq -se 'reduce .[].action as $a ({active:0,peak:0,count:0};
+    if $a == "session.get" then .active += 1 | .count += 1 | .peak = ([.peak,.active] | max)
+    elif $a == "probe.finished" then .active -= 1 else . end) | .count == 7 and .peak == 7 and .active == 0' "$API_LOG" >/dev/null
+echo 'ok - OpenCode Plan lock, three API calls, rollback, self-registration, addressing, and route A/B frames'
+
+cmux-municate dismiss --keep-pane fixture >/dev/null
+cmux-municate spawn --as agy --task 'agy direct prompt' agy-callee 2> "$scratch/agy-warning"
+grep -q "agy model 'missing' unavailable" "$scratch/agy-warning"
+grep -q 'cmux-municate deliver.*--initial-prompt.*-i' "$WORKSPACE_LOG"
+[ "$(awk 'previous == "--cwd" { print; exit } { previous=$0 }' "$WORKSPACE_LOG")" = "$PWD" ] || fail 'agy did not retain caller directory'
+agy_id="$(jq -r 'select(.to=="agy-callee") | .id' "$BUS/bus.jsonl")"
+CMUX_MUNICATE_STATE_DIR="$BUS" cmux-municate deliver --initial-prompt "$agy_id" | grep -q 'agy direct prompt'
+export INITIAL_PROMPT_LOG="$scratch/initial-prompt"
+launch="$(awk 'previous == "--command" { print; exit } { previous=$0 }' "$WORKSPACE_LOG")"
+[[ "$launch" == *"$agy_id"* ]]
+CMUX_MUNICATE_STATE_DIR="$BUS" bash -c "$launch"
+grep -q 'agy direct prompt' "$INITIAL_PROMPT_LOG"
+if jq -se --arg id "$agy_id" 'any(.[]; .text | contains($id))' "$PASTE_LOG" >/dev/null; then fail 'duplicated direct task via paste'; fi
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook SessionStart <<<'{"conversationId":"fixture"}' | grep -qx '{}'
+pending="$XDG_STATE_HOME/cmux-municate/pending/$CMUX_WORKSPACE_ID"
+jq -e '.state == "idle"' "$pending/$CALLEE_2.state" >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook Notification <<<'{"conversationId":"fixture"}' >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook PreInvocation <<<'{"conversationId":"fixture"}' >/dev/null
+jq -e '.state == "blocked"' "$pending/$CALLEE_2.state" >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook Stop <<<'{"fullyIdle":true}' >/dev/null
+jq -e '.state == "idle"' "$pending/$CALLEE_2.state" >/dev/null
+cmux-municate deliver --drain-agy "$CMUX_WORKSPACE_ID" "$CALLEE_2" ended
+[ ! -f "$pending/$CALLEE_2.state" ]
+echo 'ok - agy model fallback, direct prompt, Hook and drain'
+
+# An agy dialog blocks paste, even for a manually registered session. A
+# declared generic driver takes precedence over a leftover agy state file.
+child_pending="$XDG_STATE_HOME/cmux-municate/pending/$CHILD_WORKSPACE"
+expect_exit 1 env AGY_DIALOG=1 cmux-municate send agy-callee send 'protected metadata route'
+CMUX_WORKSPACE_ID="$CMUX_WORKSPACE_ID" CMUX_SURFACE_ID="$CALLEE" cmux-municate deliver --agy-hook SessionStart <<<'{"conversationId":"manual"}' >/dev/null
+expect_exit 1 env AGY_DIALOG=1 cmux-municate send callee send 'protected inferred route'
+CMUX_SURFACE_ID="$CALLEE" cmux-municate init --as custom callee >/dev/null
+AGY_DIALOG=1 cmux-municate send callee send 'generic metadata overrides state' >/dev/null
+
+queue_fixture() {
+    local id="$1" label="$2"
+    local event
+    event="$(jq -Rce --arg id "$id" 'fromjson? | select(.id == $id)' "$BUS/bus.jsonl")"
+    jq -nc --arg bus "$BUS" --arg text "$label" --argjson event "$event" \
+        '{bus:$bus,text:$text,event:$event,queued_at:now}' > "$child_pending/$CALLEE_2.$id.json"
+}
+mkdir -p "$child_pending"
+open_id="$(cmux-municate ask agy-callee 'queued open ask')"
+closed_id="$(cmux-municate ask agy-callee 'queued closed ask')"
+CMUX_WORKSPACE_ID="$CHILD_WORKSPACE" CMUX_SURFACE_ID="$CALLEE_2" CMUX_MUNICATE_STATE_DIR="$BUS" cmux-municate answer "$closed_id" closed >/dev/null
+queue_fixture "$open_id" replay-open-ask
+queue_fixture "$closed_id" drop-closed-ask
+queue_fixture "$agy_id" replay-done-send
+cmux-municate deliver --drain-agy "$CHILD_WORKSPACE" "$CALLEE_2" idle
+jq -se 'any(.[]; .text == "replay-open-ask") and any(.[]; .text == "replay-done-send") and all(.[]; .text != "drop-closed-ask")' "$PASTE_LOG" >/dev/null
+echo 'ok - four-level delivery routing and agy drain of pending sends and open asks'
+
+cmux-municate dismiss --delete-session oc-callee >/dev/null
+jq -se 'last | .action == "session.remove" and .sid == "ses_callee123456"' "$API_LOG" >/dev/null
+expect_exit 1 env CLOSE_LAST_SURFACE=1 FAIL_CLOSE_WORKSPACE=1 cmux-municate dismiss agy-callee
+grep -q 'confirmation_required' "$scratch/error"
+jq -e '.sessions["agy-callee"] != null' "$BUS/sessions.json" >/dev/null
+CLOSE_LAST_SURFACE=1 cmux-municate dismiss agy-callee | grep -q "closed workspace $CHILD_WORKSPACE"
+grep -qxF "$CHILD_WORKSPACE" "$WORKSPACE_LOG"
+grep -qxF -- '--force' "$WORKSPACE_LOG"
+jq -e '.sessions["agy-callee"] == null' "$BUS/sessions.json" >/dev/null
+hop_id="$(cmux-municate send callee send 'hop root')"
+hop_next="$(CMUX_MUNICATE_MAX_HOPS=1 cmux-municate send callee send --ref "$hop_id" 'first hop')"
+expect_exit 1 env CMUX_MUNICATE_MAX_HOPS=1 cmux-municate send callee send --ref "$hop_next" 'exceeds max hops'
+echo 'ok - API/workspace dismissal and max hops'
+
+main_name="$(jq -er '.sessions | to_entries[] | select(.value == "opencode:ses_self123456") | .key' "$BUS/sessions.json")"
+OPENCODE_SESSION_ID=ses_self123456 WORKSPACE_LOG="$scratch/batch-workspace" FAKE_CREATED=ses_batch123456 \
+    cmux-municate spawn --as opencode --no-say batch-callee >/dev/null
+# Give the main session caller metadata so the self guard is what protects it.
+jq -e --arg main "$main_name" '
+    select(.meta[$main].self == true and .meta["batch-callee"].caller == $main) |
+    .meta[$main].caller = "caller"' "$BUS/sessions.json" > "$scratch/registry"
+mv "$scratch/registry" "$BUS/sessions.json"
+cmux-municate dismiss --all-spawned >/dev/null
+jq -e --arg main "$main_name" '
+    .sessions[$main] == "opencode:ses_self123456" and .meta[$main].self == true and
+    (.sessions | has("batch-callee")) and (.meta | has("batch-callee"))' "$BUS/sessions.json" >/dev/null
+echo 'ok - default bulk dismissal preserves other callers and self registrations'
+OPENCODE_SESSION_ID=ses_self123456 cmux-municate dismiss --all-spawned >/dev/null
+jq -e '.sessions["batch-callee"] == null' "$BUS/sessions.json" >/dev/null
+
+# Channel propagation, including the default override of a sticky OpenCode tab.
+named="$XDG_STATE_HOME/cmux-municate/channels/isolated"
+OPENCODE_SESSION_ID=ses_peer123456 cmux-municate --channel isolated init --opencode peer >/dev/null
+cmux-municate ask --channel isolated peer 'named' >/dev/null
+jq -se 'last.payload.text | contains(" channel=isolated]")' "$API_LOG" >/dev/null
+OPENCODE_SESSION_ID=ses_peer123456 FAKE_CONTEXT="$named" cmux-municate roster --json |
+    jq -e --arg named "$named" '.bus_dir == $named and .me == "peer"' >/dev/null
+CMUX_MUNICATE_STATE_DIR="$scratch/explicit" OPENCODE_SESSION_ID=ses_peer123456 FAKE_CONTEXT="$named" \
+    cmux-municate --channel default roster --json | jq -e --arg bus "$BUS" '.bus_dir == $bus' >/dev/null
+FAKE_CONTEXT="$named" cmux-municate send ses_peer123456 send default >/dev/null
+jq -se 'last.payload.text | contains(" channel=default]")' "$API_LOG" >/dev/null
+cmux-municate --state-dir "$scratch/explicit" send ses_peer123456 send explicit >/dev/null
+jq -se 'last.payload.text | contains(" state-dir=")' "$API_LOG" >/dev/null
+named_id="$(cmux-municate --channel isolated send user send first)"
+cmux-municate --channel isolated deliver --initial-prompt "$named_id" | grep -F ' channel=isolated]' >/dev/null
+cmux-municate --channel isolated send all ask 'named broadcast' >/dev/null
+jq '.sessions += {mine:"opencode:ses_mychild", other:"opencode:ses_otherchild", gone:"opencode:ses_deadchild"} |
+    .meta += {mine:{caller:"caller"},other:{caller:"callee"},gone:{caller:"caller"}}' \
+    "$BUS/sessions.json" > "$scratch/prepared"
+mv "$scratch/prepared" "$BUS/sessions.json"
+cmux-municate send all ask 'default broadcast' >/dev/null 2> "$scratch/broadcast"
+grep -q 'skipping unreachable recipient.*gone' "$scratch/broadcast"
+jq -se '[.[] | select(.body == "default broadcast") | .to] == ["mine"]' "$BUS/bus.jsonl" >/dev/null
+echo 'ok - named and explicit doorbells, sticky context and default override'
+
+# Occupied keys are never probed, including with 32-character requested names.
+long_name=abcdefghijklmnopqrstuvwxyz123456
+OPENCODE_SESSION_ID=ses_deadoriginal cmux-municate init --opencode "$long_name" >/dev/null
+: > "$API_LOG"
+collision_receipt="$(FAKE_CREATED=ses_collision WORKSPACE_LOG="$scratch/collision-tui" \
+    cmux-municate spawn --as opencode --task collision "$long_name")"
+collision_name="$(awk '{print $3}' <<< "$collision_receipt")"
+[[ "$collision_name" =~ ^abcdefghijklmnopqrstuvwxyz1-[a-f0-9]{4}$ ]] || fail "unexpected collision receipt: $collision_receipt"
+jq -se --arg name "$collision_name" '
+    map(.action) == ["session.create","experimental.session.instructions.entry.put","session.prompt"] and
+    .[0].payload.metadata["cmux-municate"].name == $name and .[1].payload.value.name == $name
+' "$API_LOG" >/dev/null
+jq -se --arg name "$collision_name" 'last.to == $name and last.body == "collision"' "$BUS/bus.jsonl" >/dev/null
+init_collision="$(CMUX_SURFACE_ID="$DIRECT" cmux-municate init caller | awk '{print $3}')"
+[[ "$init_collision" =~ ^caller-[a-f0-9]{4}$ ]]
+[ "$(CMUX_SURFACE_ID="$DIRECT" cmux-municate init "$init_collision" | awk '{print $3}')" = "$init_collision" ]
+api_alias="$(OPENCODE_SESSION_ID=ses_init_alias cmux-municate init --opencode caller | awk '{print $3}')"
+[[ "$api_alias" =~ ^caller-[a-f0-9]{4}$ ]]
+OPENCODE_SESSION_ID=ses_init_alias cmux-municate init --opencode renamed-api >/dev/null
+OPENCODE_SESSION_ID=ses_init_alias cmux-municate roster --json | jq -e '.me == "renamed-api"' >/dev/null
+update_config() {
+    jq "$1" "$CMUX_MUNICATE_CONFIG_FILE" > "$scratch/updated-config"
+    mv "$scratch/updated-config" "$CMUX_MUNICATE_CONFIG_FILE"
+}
+update_config '.roles.plan.harnesses.opencode.toolbar_preset = "configured-but-unavailable"'
+printf '%s\n' '{"plugins":[]}' > "$OPENCODE_CONFIG_DIR/cli.json"
+FAKE_CREATED=ses_fallback WORKSPACE_LOG="$scratch/fallback-tui" cmux-municate spawn --role plan --no-say fallback >/dev/null
+jq -se '[.[] | select(.action == "session.create")][-1].payload | has("model") == false and .metadata["cmux-municate"].profile == null' "$API_LOG" >/dev/null
+echo 'ok - local collision suffix, consistent final name and optional toolbar fallback'
+
+printf '%s\n' '{"plugins":[{"package":"fixture/prompt-toolbar","options":{"presets":[{"id":"exec","plan":{"providerID":"fixture","modelID":"toolbar-exec"}},{"id":"custom-preset","plan":{"providerID":"fixture","modelID":"toolbar-custom"}},{"id":"unknown-role","plan":{"providerID":"fixture","modelID":"toolbar-unknown"}}]}}]}' > "$OPENCODE_CONFIG_DIR/cli.json"
+update_config '
+    .roles.exec.harnesses.opencode.models = {plan:"fixture/role-plan#low",build:"fixture/role-build"} |
+    .roles.exec.harnesses.opencode.model = "fixture/role-single" |
+    .harness_info.opencode.default_models = {plan:"fixture/harness-plan",build:"fixture/harness-build"} |
+    .harness_info.opencode.default_model = "fixture/harness-single" |
+    .roles.plan.harnesses.opencode.model = "fixture/plan-single"
+'
+expect_api_model() {
+    local name="$1" expected_model="$2" expected_preset="$3"
+    shift 3
+    FAKE_CREATED="ses_$name" WORKSPACE_LOG="$scratch/models-tui" \
+        cmux-municate spawn --no-say "$@" "$name" 2> "$scratch/model-warning" >/dev/null
+    jq -se --arg model "$expected_model" --arg profile "$expected_preset" '
+        [.[] | select(.action == "session.create")][-1].payload |
+        .agent == "plan" and (.metadata["session-spawn"] == null) and
+        (.metadata["cmux-municate"].profile == (if $profile == "" then null else $profile end)) and
+        (if $model == "" then has("model") == false else
+            .model | (.providerID + "/" + .id + (if .variant then "#" + .variant else "" end)) == $model
+        end)
+    ' "$API_LOG" >/dev/null
+    cmux-municate dismiss "$name" >/dev/null
+}
+expect_api_model l1-explicit fixture/explicit '' --profile Team.exec --role exec --model fixture/explicit
+expect_api_model l1-default '' '' --role exec --model default
+expect_api_model l1-dash '' '' --role exec --model=-
+expect_api_model l2-implied fixture/toolbar-exec exec --role exec
+expect_api_model l2-unknown fixture/toolbar-unknown unknown-role --role unknown-role
+grep -q "warning: unknown role 'unknown-role'" "$scratch/model-warning"
+expect_api_model l4-unknown fixture/harness-plan '' --role unconfigured
+update_config '.roles["Team.exec"].harnesses.opencode.toolbar_preset = "custom-preset"'
+expect_api_model l2-explicit fixture/toolbar-custom custom-preset --as opencode
+update_config '.roles.exec.harnesses.opencode.toolbar_preset = null'
+expect_api_model l3-plan fixture/role-plan#low '' --role exec
+expect_api_model l3-single fixture/plan-single '' --role plan
+update_config 'del(.roles.plan.harnesses.opencode.model, .harness_info.opencode.default_models)'
+expect_api_model l4-single fixture/harness-single '' --role plan
+update_config 'del(.harness_info.opencode.default_model)'
+expect_api_model l5-cli '' '' --role plan
+echo 'ok - five model levels, toolbar preset states, role fallback and Plan model precedence'
+
+update_config '
+    .roles.agy = {default_harness:"agy",harnesses:{agy:{model:"unavailable#high",mode:"plan"}}} |
+    .harness_info.agy.default_model = "available" |
+    .harness_info.agy.default_mode = "auto"
+'
+cmux-municate spawn --role agy --no-say agy-level4 2> "$scratch/agy-warning" >/dev/null
+grep -q "agy model 'unavailable#high' unavailable" "$scratch/agy-warning"
+grep -q -- '--model available --mode plan$' "$WORKSPACE_LOG"
+! grep -q -- '--effort' "$WORKSPACE_LOG" || fail 'L3 effort carried into L4'
+jq -e '.meta["agy-level4"] | .model == "available" and .model_fallback' "$BUS/sessions.json" >/dev/null
+cmux-municate dismiss agy-level4 >/dev/null
+update_config '.roles.agy.harnesses.agy |= (.model = "family#medium" | .mode = "default")'
+cmux-municate spawn --role agy --no-say agy-family >/dev/null
+grep -q -- '--model family-medium$' "$WORKSPACE_LOG"
+! grep -Eq -- ' --(mode|effort) ' "$WORKSPACE_LOG" || fail 'sentinel mode or duplicate effort reached agy'
+cmux-municate dismiss agy-family >/dev/null
+cmux-municate spawn --role agy --mode auto --model 'available#high' --no-say agy-base >/dev/null
+grep -q -- '--model available --effort high --mode auto$' "$WORKSPACE_LOG"
+cmux-municate dismiss agy-base >/dev/null
+expect_exit 2 cmux-municate spawn --role agy --model unavailable --no-say agy-explicit-invalid
+echo 'ok - agy role-to-Harness fallback, catalog variants, and mode precedence'
+
+seed_registry() {
+    local directory="$1" size="$2" now
+    now="$(date +%s)"
+    mkdir -p "$directory"
+    jq -n --argjson size "$size" --argjson now "$now" '
+        reduce range($size) as $i ({sessions:{},meta:{}};
+            ("session-" + ($i|tostring)) as $name |
+            .sessions[$name] = ("opencode:ses_seed" + ($i|tostring)) |
+            .meta[$name] = {registered_at:($now - $size + $i)})
+    ' > "$directory/sessions.json"
+    : > "$directory/bus.jsonl"
+}
+registry_fixture="$scratch/registry-fixture"
+seed_registry "$registry_fixture" 30
+: > "$CMUX_LOG"
+cmux-municate --state-dir "$registry_fixture" dismiss --all-in-channel >/dev/null
+[ ! -e "$registry_fixture/.last_prune" ] && [ ! -s "$CMUX_LOG" ]
+seed_registry "$registry_fixture" 31
+jq '.meta["session-0"].registered_at = 1 | .meta["session-1"].registered_at = 1 |
+    .sessions.closed = "surface:99" | del(.sessions["session-2"], .meta["session-2"])' \
+    "$registry_fixture/sessions.json" > "$scratch/prepared"
+mv "$scratch/prepared" "$registry_fixture/sessions.json"
+printf '%s\n' '{"type":"ask","id":"89abcdef","from":"session-1","to":"session-3","ts":"2000-01-01T00:00:00Z","status":"open"}' > "$registry_fixture/bus.jsonl"
+: > "$API_LOG"
+echo '31-entry fixture (real/user/sys):'
+time -p cmux-municate --state-dir "$registry_fixture" dismiss --all-in-channel >/dev/null
+[ "$(grep -c 'rpc system.tree' "$CMUX_LOG")" = 1 ] && [ ! -s "$API_LOG" ]
+jq -e '.sessions | has("session-1") and (has("closed") or has("session-0") | not)' "$registry_fixture/sessions.json" >/dev/null
+jq -e 'keys == ["session-0"]' "$registry_fixture/archived.json" >/dev/null
+cmux-municate --state-dir "$registry_fixture" send session-0 send revived >/dev/null
+jq -e '.sessions["session-0"] == "opencode:ses_seed0"' "$registry_fixture/sessions.json" >/dev/null
+jq -e 'length == 0' "$registry_fixture/archived.json" >/dev/null
+seed_registry "$registry_fixture" 61
+: > "$CMUX_LOG"
+cmux-municate --state-dir "$registry_fixture" dismiss --all-in-channel >/dev/null
+[ ! -s "$CMUX_LOG" ]
+printf '0\n' > "$registry_fixture/.last_prune"
+jq -n '[range(5000) | {key:("cold-" + tostring),value:{address:"opencode:ses_old",meta:{},archived_at:.}}] | from_entries' > "$registry_fixture/archived.json"
+: > "$API_LOG"
+echo '61-entry fixture (real/user/sys):'
+time -p cmux-municate --state-dir "$registry_fixture" dismiss --all-in-channel >/dev/null
+[ "$(grep -c 'rpc system.tree' "$CMUX_LOG")" = 1 ] && [ ! -s "$API_LOG" ]
+jq -e '.sessions | length == 60 and (has("session-0") | not)' "$registry_fixture/sessions.json" >/dev/null
+jq -e 'length == 5000 and has("session-0") and (has("cold-0") | not)' "$registry_fixture/archived.json" >/dev/null
+jq '.expired = {address:"opencode:ses_dead_archived",meta:{},archived_at:0}' \
+    "$registry_fixture/archived.json" > "$scratch/prepared"
+mv "$scratch/prepared" "$registry_fixture/archived.json"
+expect_exit 1 cmux-municate --state-dir "$registry_fixture" send expired send test
+grep -q 'archived session.*has expired' "$scratch/error"
+jq -e 'has("expired") | not' "$registry_fixture/archived.json" >/dev/null
+echo 'ok - 30/24h/3d/60 pruning, protected asks, 5000 FIFO and revival'
+
+probe_fixture="$scratch/probe-fixture"
+seed_registry "$probe_fixture" 13
+jq '.sessions += {cached:"opencode:ses_cached", archived:"opencode:ses_archived", unknown:"opencode:ses_unknown", closed:"surface:99"}' \
+    "$probe_fixture/sessions.json" > "$scratch/prepared"
+mv "$scratch/prepared" "$probe_fixture/sessions.json"
+: > "$API_LOG"; : > "$CMUX_LOG"
+export FAKE_SESSIONS='{"data":[{"id":"ses_cached","time":{}},{"id":"ses_archived","time":{"archived":1}}]}'
+TRACK_PROBES=1 cmux-municate --state-dir "$probe_fixture" roster --prune --json |
+    jq -e 'any(.sessions[]; .name == "unknown" and .unknown) and any(.sessions[]; .name == "cached" and .live)' >/dev/null
+jq -se 'map(select(.action == "session.list")) | length == 1' "$API_LOG" >/dev/null
+jq -se 'reduce .[] as $e ({active:0,peak:0,count:0};
+    if $e.action == "session.get" then .active += 1 | .count += 1 | .peak = ([.peak,.active] | max)
+    elif $e.action == "probe.finished" then .active -= 1 else . end) | .count == 14 and .peak == 12 and .active == 0' "$API_LOG" >/dev/null
+[ "$(grep -c 'rpc system.tree' "$CMUX_LOG")" = 1 ]
+jq -e '.sessions | has("cached") and has("unknown") and (has("archived") or has("closed") | not)' "$probe_fixture/sessions.json" >/dev/null
+echo 'ok - session.list hits, 12-wide fallback, and authoritative prune'
+
+mkdir -p "$HOME/.local/bin" "$HOME/.agents" "$HOME/.claude" "$HOME/.gemini/config"
+ln -s "$repo/bin/agent-send" "$HOME/.local/bin/agent-send"
+ln -s /invalid/unrelated "$HOME/.local/bin/agent-unrelated"
+printf '%s\n' '{"unrelated":{}}' > "$HOME/.gemini/config/hooks.json"
+"$repo/install.sh"
+[ -L "$HOME/.local/bin/cmux-municate" ] && [ ! -L "$HOME/.local/bin/agent-send" ] && [ -L "$HOME/.local/bin/agent-unrelated" ]
+[ ! -e "$XDG_CONFIG_HOME/opencode/tui-plugins" ] && [ ! -e "$XDG_CONFIG_HOME/cmux-municate" ]
+CMUX_MUNICATE_CONFIG_FILE="$scratch/override/config.json" "$repo/install.sh" --init-config
+cmp "$repo/examples/config.json" "$scratch/override/config.json"
+unset CMUX_MUNICATE_CONFIG_FILE
+"$repo/install.sh" --init-config
+cmp "$repo/examples/config.json" "$XDG_CONFIG_HOME/cmux-municate/config.json"
+[ ! -e "$XDG_CONFIG_HOME/cmux-municate/profiles.json" ] && [ ! -e "$XDG_CONFIG_HOME/cmux-municate/harnesses.json" ]
+printf '%s\n' '{"default_role":"custom"}' > "$XDG_CONFIG_HOME/cmux-municate/config.json"
+"$repo/install.sh" --all >/dev/null
+for target in "$HOME/.claude" "$HOME/.gemini" "$HOME/.agents" "$XDG_CONFIG_HOME/opencode"; do
+    [ -L "$target/skills/cmux-municate" ] || fail "missing Skill at $target"
+done
+jq -e '.unrelated == {} and (."cmux-municate" | length == 6)' "$HOME/.gemini/config/hooks.json" >/dev/null
+[ -L "$XDG_CONFIG_HOME/opencode/tui-plugins/cmux-municate-ui" ]
+"$repo/install.sh" --uninstall
+"$repo/install.sh" --uninstall
+[ ! -L "$HOME/.local/bin/cmux-municate" ] && [ ! -L "$XDG_CONFIG_HOME/opencode/tui-plugins/cmux-municate-ui" ]
+jq -e '.default_role == "custom"' "$XDG_CONFIG_HOME/cmux-municate/config.json" >/dev/null
+jq -e 'keys == ["unrelated"]' "$HOME/.gemini/config/hooks.json" >/dev/null
+[ -f "$BUS/sessions.json" ]
+echo 'ok - installer defaults, optional assets, idempotent install/uninstall and user config preservation'
