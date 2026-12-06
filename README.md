@@ -2,8 +2,15 @@
 
 [简体中文](README.zh-CN.md)
 
-Local session messaging across cmux workspaces and agent harnesses. Derived from
-[0xNekr/cmux-bus](https://github.com/0xNekr/cmux-bus) under Apache-2.0; see [NOTICE](NOTICE).
+A lightweight, pure-CLI multi-session messaging and orchestration tool for terminal AI coding agents inside `cmux`. Spawn and coordinate sessions across workspaces and harnesses without polluting your repositories. Derived from [0xNekr/cmux-bus](https://github.com/0xNekr/cmux-bus) under Apache-2.0; see [NOTICE](NOTICE).
+
+## Core features
+
+- **Cross-harness & cross-workspace messaging:** Coordinate OpenCode, `agy`, Claude Code, Codex, and custom CLI harnesses through one `cmux-municate` entry point. Works across `cmux` workspaces on a default machine-wide channel, or isolate tasks with `--channel <slug>`.
+- **Four-verb workflow (`spawn` / `ask` / `answer` / `send`):** Launch a child session with its initial brief in one step (`spawn`), open threaded Q&A or read-only review requests (`ask`), reply with automatic peer routing and idempotent deduplication (`answer`), or deliver one-way notices (`send`).
+- **Human-in-the-loop by default:** OpenCode sessions launch over the API route locked to `plan` mode—reusing live workspaces without workspace leaks—and stay alive for follow-ups until you explicitly run `dismiss`.
+- **Single-file declarative config:** Configure per-role default harnesses, models, and drivers in `~/.config/cmux-municate/config.json`, override per call with `--as` / `--model`, and inspect effective settings via `cmux-municate config`.
+- **Zero repo pollution & self-maintaining registry:** Pure Bash + `jq` + `cmux`, storing all state externally under `~/.local/state/cmux-municate/` with lazy registration, `roster --probe` liveness checks, automatic stale pruning, and archive revival.
 
 ## Quick start
 
@@ -52,5 +59,6 @@ your global prompt file (for example, `CLAUDE.md`):
 > Load the `cmux-municate` Skill when receiving `[cmux-municate <type> · <from> · <id>]` or `<context key="cmux-municate">`.
 > Load the Skill to spawn sessions, exchange questions and answers, or request a read-only review.
 
-See the [setup guide](docs/setup-and-ops.md), [protocol](docs/protocol.md), and
-[architecture](docs/architecture.md) (Chinese).
+## Documentation
+
+Sorry—due to limited time and energy, I do not maintain multi-language translations for the other docs. All detailed documentation in [`docs/`](docs/) is written in Chinese; please use an AI tool to translate it as needed.

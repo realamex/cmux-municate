@@ -2,8 +2,15 @@
 
 [English](README.md)
 
-在本机跨 cmux 工作区、跨 Harness 派生会话并收发消息。项目源自
-[0xNekr/cmux-bus](https://github.com/0xNekr/cmux-bus)（Apache-2.0），详见 [NOTICE](NOTICE)。
+面向 `cmux` 终端环境的轻量级、纯 CLI 多会话协作与消息工具，支持跨工作区、跨 Harness 派生子会话并收发消息，零仓库污染。项目源自 [0xNekr/cmux-bus](https://github.com/0xNekr/cmux-bus)（Apache-2.0），详见 [NOTICE](NOTICE)。
+
+## 核心功能
+
+- **跨 Harness、跨工作区协作**：用统一的 `cmux-municate` 入口打通 OpenCode、`agy`、Claude Code、Codex 及自定义终端 Harness；默认走单机全局通道跨工作区互通，也可用 `--channel <slug>` 隔离独立协作。
+- **四动词极简协作流（`spawn` / `ask` / `answer` / `send`）**：一条 `spawn` 完成拉起子会话与投递首条简报，`ask` 发起独立问答或只读复审，`answer` 自动定位对端并幂等去重回复，`send` 发送单向通知。
+- **默认人在回路门禁**：OpenCode 经 API 路由派生并锁定 `plan` 模式启动、复用已有工作区不产生冗余窗口；复审通过后保留会话承接跟进，仅在显式执行 `dismiss` 时清理。
+- **单文件声明式配置**：通过 `~/.config/cmux-municate/config.json` 集中管理各角色默认 Harness、模型与驱动，支持 `--as` / `--model` 临时覆盖，用 `cmux-municate config` 一键查看生效配置。
+- **零仓库污染与自维护注册表**：纯 Bash + `jq` + `cmux`，所有状态外置在 `~/.local/state/cmux-municate/`；支持首次使用懒登记、`roster --probe` 探活、过期自动清理与冷表按短名复活。
 
 ## 快速开始
 
@@ -40,4 +47,6 @@ cmux-municate roster --probe
 > 收到 `[cmux-municate <type> · <from> · <id>]` 或 `<context key="cmux-municate">` 时，加载 `cmux-municate` Skill。
 > 需要派生会话、跨会话问答或邀请只读复审时，加载 `cmux-municate` Skill。
 
-详见[安装与运维](docs/setup-and-ops.md)、[协议](docs/protocol.md)和[架构](docs/architecture.md)。
+## 详细文档
+
+更多安装运维、协议与架构说明见 [`docs/`](docs/) 目录。
