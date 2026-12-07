@@ -9,7 +9,7 @@ description: '收到 [cmux-municate <type> · <from> · <id>] 或 <context key="
 
 | 命令 | 用途 |
 |---|---|
-| `cmux-municate spawn --role <exec\|plan> [--as <opencode\|agy>] --task-file - <name> <<'EOF'` | 一步完成建总线、自注册、拉起新会话与投递首条简报；执行用 `exec`，分析用 `plan`，按任务选下方模板。 |
+| `cmux-municate spawn --role <exec\|plan> [--as <opencode\|agy>] --task-file - <name> <<'EOF'` | 一步完成建总线、自注册、拉起新会话与投递首条简报；`--role` 按能力路由（变更落地及落地细节/代码审核用 `exec`，思路/架构分析与设计审核用 `plan`），模板按是否写文件选下方 A/B。 |
 | `cmux-municate ask <target> '<问题>'` | 开独立线程提问、上报阻塞或邀请只读复审。 |
 | `cmux-municate answer <ask-id> '<答复>'` | 回复本次问答、给出复审结论或明确叫停。 |
 | `cmux-municate answer --redeliver <ask-id\|answer-id>` | 投递失败后，用原 ID 和原正文补投自己的已保存回复。 |
@@ -26,6 +26,7 @@ description: '收到 [cmux-municate <type> · <from> · <id>] 或 <context key="
 - 非人工明确授权，不得绕过本 Skill 与 `cmux-municate spawn` 正式入口直接用底层命令拉起会话（避免工作区和模型行为误判）。
 - 明确新开独立会话且发起方（`caller`）尚未派过同任务子会话时，直接执行 `cmux-municate spawn`。不确定是否已有可复用的子会话、需找已有会话通信或存在多个并行子会话时，先用 `cmux-municate roster` 核对。同一任务复用原子会话，无关任务或上下文漂移时新开；复审通过后保留会话，仅在人明确要求时清理。
 - OpenCode 子会话（`callee`）从 Plan 启动；门铃与方案确认不能代替人工切至 Build 并明确授权。写任务在 Template A 声明允许修改路径，不触碰其他子会话负责的范围。
+- 独立派发审核会话时按审核对象选路由：审思路、架构或方案设计用 `--role plan`，审落地细节、施工清单或代码实现用 `--role exec`；两者均为只读非执行者，统一用 Template B（执行完工后的常规复审仍由源会话自行完成，不另行 `spawn`）。
 - 较长消息首行写一句简短摘要（极短消息除外）。发送前不预贴全文，命令返回后只简报结果；派发、提问或回复后结束回合，不轮询或读对端会话。
 
 ## 收到门铃与复审
@@ -79,16 +80,16 @@ description: '收到 [cmux-municate <type> · <from> · <id>] 或 <context key="
 4. 交付验收核对表、手测/复核步骤与验证摘要，等待人工验收。
 ```
 
-### Template B：专题分析 / 调研会话
+### Template B：专题分析 / 调研 / 只读审核会话
 
-不涉及修改计划的排查、调研、方案分析均用本模板。
+不涉及修改计划的排查、调研、方案分析及独立派发的只读审核（含 `--role exec` 的细节审核）均用本模板。
 
 ```text
-主题：<一句话分析主题>
+主题：<一句话分析或审核主题>
 
 ### 角色与目标
-你是专题分析会话。围绕下方目标与线索深入排查并给出结论。
-只读分析，不落盘；完成后在本会话输出结论，不向发布方回传。
+你是<专题分析 / 调研 / 只读设计审核 / 只读细节审核>会话（非执行者）。围绕下方目标与线索深入排查并给出结论。
+只读分析，严禁修改任何文件，无需等待切换 Build；<默认：完成后仅在本会话输出结论，不向发布方回传；若人工要求回传，改为：完成后用 cmux-municate send <发布方> 回传结论摘要>。
 
 ### 依据与线索
 - 项目规范：<如有则填路径；无则略>
