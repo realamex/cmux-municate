@@ -12,6 +12,24 @@ A lightweight, pure-CLI multi-session messaging and orchestration tool for termi
 - **Single-file declarative config:** Configure per-role default harnesses, models, and drivers in `~/.config/cmux-municate/config.json`, override per call with `--as` / `--model`, and inspect effective settings via `cmux-municate config`.
 - **Zero repo pollution & self-maintaining registry:** Pure Bash + `jq` + `cmux`, storing all state externally under `~/.local/state/cmux-municate/` with lazy registration, `roster --probe` liveness checks, automatic stale pruning, and archive revival.
 
+## Intended workflow
+
+Keep a primary **Coordinator / Planning session** (in `agy`, Claude Code, or OpenCode) focused on architecture, reviews, and decisions, while dispatching execution or analysis sessions across `cmux` workspaces and harnesses:
+
+- **Execution loop:** Run `cmux-municate spawn --role exec` to launch a worker in `plan` mode with its cold-start brief. The worker verifies current state and uses `ask` for ambiguities or 3-round blockers; once you switch it to `build` and authorize, it implements, self-checks, and sends a final `ask` for read-only review.
+- **Ongoing follow-up:** Sessions stay registered after review so you can continue sending incremental notices (`send`) or follow-up questions (`ask`), and run `dismiss <name>` only when the task is completely finished.
+
+```mermaid
+flowchart TD
+    M["Primary Session<br/>(agy / Claude / OpenCode)"] -->|"spawn --role exec<br/>(cross-workspace / harness)"| W["Worker Session (plan mode)"]
+    W -->|"Ambiguity or 3-round blocker: ask"| M
+    M -->|"answer"| W
+    W --> G{"Human switches to Build<br/>and authorizes"}
+    G -->|"Self-check passed:<br/>ask for read-only review"| M
+    M -->|"answer (approve / stop)"| W
+    W --> D["Keep alive for follow-ups<br/>dismiss when done"]
+```
+
 ## Quick start
 
 Requires `cmux`, `jq`, and `bash`. Keep `~/.local/bin` on `PATH`.

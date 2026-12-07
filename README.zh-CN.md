@@ -12,6 +12,24 @@
 - **单文件声明式配置**：通过 `~/.config/cmux-municate/config.json` 集中管理各角色默认 Harness、模型与驱动，支持 `--as` / `--model` 临时覆盖，用 `cmux-municate config` 一键查看生效配置。
 - **零仓库污染与自维护注册表**：纯 Bash + `jq` + `cmux`，所有状态外置在 `~/.local/state/cmux-municate/`；支持首次使用懒登记、`roster --probe` 探活、过期自动清理与冷表按短名复活。
 
+## 预期用法
+
+以一个**主控 / 规划会话**（可在 `agy`、Claude Code 或 OpenCode 中）专注方案、复审与拍板，跨 `cmux` 工作区和不同 Harness 派发执行或分析子会话：
+
+- **执行闭环**：主会话用 `cmux-municate spawn --role exec` 拉起执行会话（OpenCode 默认锁定 `plan` 模式）并投递冷启动简报 → 子会话核对现状，遇疑点或 3 轮阻塞通过 `ask` 上报 → 你切到 `build` 授权落地 → 完成后通过 `ask` 邀请主会话只读复审。
+- **持续承接**：复审通过后默认保留会话登记，后续可直接用 `send` 发增量通知或继续 `ask`，待整项任务彻底结束再手动 `dismiss <短名>`。
+
+```mermaid
+flowchart TD
+    M["主会话<br/>(agy / Claude / OpenCode)"] -->|"spawn --role exec<br/>跨工作区 / 跨 Harness 派发"| W["执行会话（默认 plan）"]
+    W -->|"疑点 / 3 轮阻塞：ask"| M
+    M -->|"answer 拍板"| W
+    W --> G{"人切至 Build<br/>授权落地"}
+    G -->|"自检完成：<br/>ask 只读复审"| M
+    M -->|"answer 通过 / 叫停"| W
+    W --> D["保留承接跟进<br/>完成后 dismiss"]
+```
+
 ## 快速开始
 
 依赖 `cmux`、`jq` 和 `bash`，并确保 `~/.local/bin` 在 `PATH` 中。
