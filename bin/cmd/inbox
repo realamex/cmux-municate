@@ -26,14 +26,10 @@ municate_need_sessions
 me="$(municate_current_session)"
 [ -n "$me" ] || { echo "cmux-municate inbox: this session is not registered — run 'cmux-municate init <your_name>' first" >&2; exit 1; }
 sessions=$(jq -c '.sessions' "$CMUX_MUNICATE_SESSIONS_FILE"); now=$(date -u +%s)
-items=$(jq -Rsr --arg me "$me" --argjson sessions "$sessions" --arg stale_filter "$stale_filter" --argjson now "$now" '
-  def root($m;$e): if $e.ref==null then $e.id else root($m;$m[$e.ref]) end;
+items=$(jq -Rsr --arg me "$me" --argjson sessions "$sessions" --arg stale_filter "$stale_filter" --argjson now "$now" "$MUNICATE_JQ_THREADS"'
   def epoch($ts): ($ts|strptime("%Y-%m-%dT%H:%M:%SZ")|mktime);
-  split("\n") | map(fromjson?) |
-  map(select(type=="object" and .id)) as $events |
-  ($events|map({key:.id,value:.})|from_entries) as $m |
-  ($events|map(select(.type != "send") | .+{root:root($m;.)})|group_by(.root)|map({root:.[0].root,last:.[-1]})) |
-  map(select(.last.to==$me and .last.type=="ask" and .last.status=="open") |
+  events | event_index as $m | open_asks($m) | [.[]] | sort_by(.root) |
+  map(select(.last.to==$me) |
     .+{stale:($sessions[.last.from] == null), age_minutes:([0, (($now - epoch(.last.ts)) / 60 | floor)] | max)}) |
   if $stale_filter=="no" then map(select(.stale|not)) elif $stale_filter=="only" then map(select(.stale)) else . end
 ' "$CMUX_MUNICATE_FILE")

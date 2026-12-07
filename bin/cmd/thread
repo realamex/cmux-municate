@@ -35,17 +35,13 @@ id="$1"
 municate_set_paths
 municate_need_existing
 
-thread=$(jq -Rsr --arg id "$id" '
-    def root($m;$e): if $e.ref==null then $e.id else root($m;$m[$e.ref]) end;
-    split("\n") | map(fromjson?) |
-    map(select(type=="object" and .id)) as $events |
-    ($events | map({key:.id,value:.}) | from_entries) as $m |
+thread=$(jq -Rsr --arg id "$id" "$MUNICATE_JQ_THREADS"'
+    events | event_index as $m |
     if $m[$id] == null then
         null
     else
         root($m;$m[$id]) as $root |
-        $events
-        | map(. + {root: root($m;.)})
+        map(. + {root: root($m;.)})
         | map(select(.root == $root))
     end
 ' "$CMUX_MUNICATE_FILE")

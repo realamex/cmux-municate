@@ -12,7 +12,7 @@
 |---|---|---|---|
 | `cmux-municate spawn` | 首条任务写入 `send` | `done` | 一步建总线、自注册、拉起子会话并投递冷启动简报，天然闭环不污染收件箱 |
 | `cmux-municate ask` | `ask` | `open` | 开独立问答线程，用于阶段答疑、阻塞上报与执行完成后邀请只读复审 |
-| `cmux-municate answer` | `answer` | `done` | 按根 `ref` 自动定位对端并原子幂等去重（`dedupe-answer`），给出答复、复审结论或叫停 |
+| `cmux-municate answer` | `answer` | `done` | 绑定目标 `ask.id`，按 `(from, ref)` 原子幂等去重；投递失败后可用 `--redeliver` 重送原事件 |
 | `cmux-municate send` | 默认 `send`（可选 `ask`/`answer`/`block`） | `done` | 单向通知，不要求回传；`block` 仅允许发给 `user`（`status="blocked"`） |
 
 ### 1.2 硬边界与设计约束
@@ -83,7 +83,7 @@ flowchart TD
   2. 查询 `sessions.json` 中 `.meta[name].harness` 对应的 `driver`；
   3. 无 `.meta` 但存在 `pending/<workspace>/<surface>.state` → `agy` 驱动；
   4. 其余 → `generic` 驱动。
-- **`agy` 队列排空规则**：`municate_agy_event_pending()` 校验 `sessions.json` 目标归属后，仅对 `ask` 校验线程仍为 `status == "open"`，对 `send` 直接放行，避免原生 `send`（`status="done"`）在忙碌排空时被误丢弃。
+- **未闭合提问与 `agy` 队列排空**：收件箱、队列和注册表归档保护共用按 `ask.id` 的判定；非 `ask` 根级旧回复按协议的历史规则解析。`municate_agy_event_pending()` 校验 `sessions.json` 中的目标归属后，仅对 `ask` 检查该条提问是否仍未闭合；`send` 不受闭合状态影响。
 - **OpenCode 统一派发目录与工作区复用**：
   - `harness_info.opencode` 默认声明 `"spawn_cwd": "~"`（`bin/lib/core.sh` 的 `agent_harness_spawn_cwd()` 展开为归一化 `$HOME` 传给 `session.create` 的 `location.directory`，`agy` 仍跟随 `$PWD`），统一归属 `~` 主 Resume 列表（环境纪律：不要在 `~` 根目录放 `AGENTS.md`，子仓库嵌套 `AGENTS.md` 由 OpenCode 按路径懒加载）。
   - `bin/drivers/opencode.sh` 通过 `agent_opencode_has_live_tui()`（`system.tree` + 单次 `ps -eo pid=,tty=,args=` 纯 Bash `case` 匹配，排除 `mini` 等非分页子命令 + 位置参数 / `lsof -n -P` 核验真实目录，约 65ms）三态检测活跃 TUI：存在匹配 `~` 的 TUI 直接复用；确认缺失时自动 `cmux new-workspace --name OpenCode --cwd "$target_dir" --focus false --command "<opencode> --session <sid>"`（严禁注入 `CMUX_MUNICATE_STATE_DIR`）；无头环境跳过拉起。

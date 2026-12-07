@@ -23,26 +23,22 @@ municate_prune_after_dismiss() (
     local archive="$CMUX_MUNICATE_ARCHIVE_FILE"
     [ -f "$archive" ] || archive=/dev/null
     jq -n --argjson now "$now" --argjson cutoff "$cutoff" --arg live "$inventory" \
-        --slurpfile hot "$CMUX_MUNICATE_SESSIONS_FILE" --slurpfile cold "$archive" --rawfile log "$CMUX_MUNICATE_FILE" '
+        --slurpfile hot "$CMUX_MUNICATE_SESSIONS_FILE" --slurpfile cold "$archive" --rawfile log "$CMUX_MUNICATE_FILE" "$MUNICATE_JQ_THREADS"'
         def epoch: if type == "number" then . elif type == "string" then (try fromdateiso8601 catch 0) else 0 end;
         ($live | split("\n") | map({key:.,value:true}) | from_entries) as $live_set |
         ($hot[0]) as $registry |
-        (reduce ($log | split("\n")[] | fromjson? | objects) as $e
-          ({activity:{}, roots:{}, threads:{}};
+         ($log | events) as $events |
+         (reduce $events[] as $e
+           ({};
            ($e.ts | epoch) as $ts |
-           .activity[$e.from] = ([.activity[$e.from] // 0,$ts] | max) |
-           .activity[$e.to] = ([.activity[$e.to] // 0,$ts] | max) |
-           (if $e.ref == null then $e.id else .roots[$e.ref] // $e.ref end) as $root |
-           .roots[$e.id] = $root |
-           if $e.type == "send" then .
-           elif $e.type == "ask" and $e.status == "open" then .threads[$root] = [$e.from,$e.to]
-           else del(.threads[$root]) end)) as $history |
-        ($history.threads | map(.[]) |
+            .[$e.from] = ([.[$e.from] // 0,$ts] | max) |
+            .[$e.to] = ([.[$e.to] // 0,$ts] | max))) as $activity |
+         ($events | event_index as $m | open_asks($m) | map(.last | .from,.to) |
            map({key:.,value:true}) | from_entries) as $protected |
         def live: (.value | startswith("opencode:")) or $live_set[.value] == true;
         ($registry.sessions | to_entries |
           {dead: map(select(live | not) | .key), live: map(select(live))}) as $groups |
-        ($groups.live | map(.key as $n | . + {active: ([$history.activity[$n] // 0,
+         ($groups.live | map(.key as $n | . + {active: ([$activity[$n] // 0,
           (($registry.meta[$n].registered_at // $registry.meta[$n].spawned_at) | epoch)] | max)}) |
           map(select($protected[.key] != true)) | sort_by(.active,.key)) as $eligible |
         ($eligible | map(select(.active < $cutoff))) as $stale |

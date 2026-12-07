@@ -40,11 +40,13 @@ pending/<workspace>/     # agy 工作区状态与待投递门铃；侧边栏按�
 |---|---|---|
 | `send` | `done` | 单向通知或冷启动首条简报；天然闭环，不进入 `cmux-municate inbox` |
 | `ask` | `open` | 发起独立问答、阻塞上报或只读复审邀请；支持逗号列表或 `all` 广播（`default/` 下仅广播本人派生的活跃子会话，`--channel` 下广播通道内其余活跃会话并自动跳过已死记录） |
-| `answer` | `done` | 闭环回复；必须绑定根 `ref`，仅限根线程参与者回复给对端，在 `bus.lock` 内按根 `ref` 原子幂等去重（`dedupe-answer`） |
+| `answer` | `done` | `ref` 绑定目标 `ask.id`；提问的参与者可回复给对端，在 `bus.lock` 内按 `(from, ref)` 原子幂等去重（`dedupe-answer`） |
 | `block` | `blocked` | 异常上报人工，仅允许 `to="user"` |
 
 - **跳数保护**：`cmux-municate send` 默认限制同一根线程最多 10 跳（`CMUX_MUNICATE_MAX_HOPS`），超限拒绝写入并提示 `cmux-municate send user block --ref <id>`。
 - **正文护栏**：支持 `--body-file <PATH|->` 与 `--task-file <PATH|->`（`jq --rawfile` 原子读取），文件/标准输入模式拒绝空正文或纯空白正文。
+- **闭合判定**：指向 `ask` 的回复只闭合该条提问。为兼容历史记录，指向非 `ask` 线程根的回复闭合同根中先于该回复落盘、且接收方是该回答者的未闭合提问。根本身是 `ask` 时优先按直接引用解释。
+- **重试与补投**：`answer` 仅允许指向 `ask` 或当前会话自身的 `answer`（拒绝 `send`/`block` 及非原回答者重试）。重复回复返回原 ID、退出 `0` 并跳过投递；若正文不同，向 stderr 提示原正文未更新。投递失败时，`answer --redeliver <ask-id|answer-id>` 使用当前会话保存的原事件补投，不接受正文、不追加日志；无匹配回复时退出 `1`。`user` 无会话投递。
 
 ---
 

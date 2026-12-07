@@ -281,6 +281,30 @@ municate_hostid() {
     printf '%s' "${HOSTNAME:-$(hostname 2>/dev/null || echo unknown)}"
 }
 
+# Shared jq definitions for thread traversal and outstanding asks. The reducer
+# only closes asks already seen in the log, including legacy root-level answers.
+MUNICATE_JQ_THREADS='
+    def events: split("\n") | map(fromjson? | objects | select(.id));
+    def event_index: map({key:.id,value:.}) | from_entries;
+    def root_walk($m;$e;$path):
+        ($path | index($e.id)) as $cycle |
+        if $cycle != null then ($path[$cycle:] | min)
+        elif $e.ref == null or $m[$e.ref] == null then $e.id
+        else root_walk($m;$m[$e.ref];$path + [$e.id]) end;
+    def root($m;$e): root_walk($m;$e;[]);
+    def open_asks($m):
+        reduce .[] as $e ({};
+            if $e.type == "ask" and $e.status == "open" then
+                .[$e.id] = {root:root($m;$e),last:$e}
+            elif $e.type == "answer" and $e.ref != null then
+                $m[$e.ref] as $parent |
+                if $parent.type == "ask" then del(.[$e.ref])
+                elif $parent != null and root($m;$parent) == $e.ref then
+                    with_entries(select(.value.root != $e.ref or .value.last.to != $e.from))
+                else . end
+            else . end);
+'
+
 municate_append_event() (
 
     local event="$1"
@@ -331,16 +355,12 @@ municate_append_event() (
         fi
     fi
     if [ "${2:-}" = dedupe-answer ]; then
-        local duplicate from root
-        read -r from root < <(jq -r '[.from, .ref] | @tsv' <<< "$event") || exit 1
-        duplicate="$(jq -Rsr --arg from "$from" --arg root "$root" '
-            reduce (split("\n")[] | fromjson? | select(type == "object" and .id)) as $e
-                ({members:{}, last:null};
-                 if $e.id == $root or .members[$e.ref // ""] then
-                     .members[$e.id] = true |
-                     if $e.type == "answer" and $e.from == $from and $e.ref == $root then .last = $e else . end
-                 else . end) |
-            .last | select(.type == "answer" and .from == $from and .ref == $root) | .id
+        local duplicate from ref
+        read -r from ref < <(jq -r '[.from,.ref] | @tsv' <<< "$event") || exit 1
+        duplicate="$(jq -Rsc --arg from "$from" --arg ref "$ref" '
+            reduce (split("\n")[] | fromjson? | objects |
+                select(.type == "answer" and .from == $from and .ref == $ref)) as $answer
+                (null; $answer) | select(. != null)
         ' "$CMUX_MUNICATE_FILE")" || exit 1
         if [ -n "$duplicate" ]; then
             printf '%s\n' "$duplicate"

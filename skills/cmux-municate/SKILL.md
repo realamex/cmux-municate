@@ -12,11 +12,14 @@ description: '收到 [cmux-municate <type> · <from> · <id>] 或 <context key="
 | `cmux-municate spawn --role <exec\|plan> [--as <opencode\|agy>] --task-file - <name> <<'EOF'` | 一步完成建总线、自注册、拉起新会话与投递首条简报；执行用 `exec`，分析用 `plan`，按任务选下方模板。 |
 | `cmux-municate ask <target> '<问题>'` | 开独立线程提问、上报阻塞或邀请只读复审。 |
 | `cmux-municate answer <ask-id> '<答复>'` | 回复本次问答、给出复审结论或明确叫停。 |
+| `cmux-municate answer --redeliver <ask-id\|answer-id>` | 投递失败后，用原 ID 和原正文补投自己的已保存回复。 |
 | `cmux-municate send <target> '<正文>'` | 单向通知；正文首参数是类型关键字或以 `--` 开头时用 `--` 分隔。 |
 | `cmux-municate roster [name]` / `cmux-municate roster --probe` | 列出已登记会话；指定名称单点探活，`--probe` 检查全表。 |
 | `cmux-municate config` | 查看生效配置及 `config.json` 的路径；角色默认 Harness 在 `roles` 中，`--as` 可临时覆盖。 |
 
 公共约定：`<name>` 用简短小写英文/连字符（如 `oc-spawn-opt`）；长正文优先用 `--body-file - <<'EOF'`（派发用 `--task-file - <<'EOF'`），避免额外写临时文件或引号转义；默认走全局通道；门铃含 `channel=<slug>` 或 `state-dir=<dir>` 时，使用对应的 `--channel` 或 `--state-dir`（含 `channel=default`）。
+
+每轮答疑或复审默认用 `ask` 开独立线程，不传 `--ref`。确需串联上下文时才传 `--ref`，同一线程共享 `CMUX_MUNICATE_MAX_HOPS` 额度（默认 10 跳）。
 
 ## 主动派发与发消息
 

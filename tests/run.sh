@@ -39,7 +39,9 @@ case "$1" in
     identify) echo '{"caller":{"pane_ref":"pane:1"}}';;
     new-surface|new-split) echo surface:3;;
     new-workspace) printf '%s\n' "$@" > "$WORKSPACE_LOG"; echo workspace:2;;
-    paste) jq -nc --arg address "$3" --arg text "${@: -1}" '{address:$address,text:$text}' >> "$PASTE_LOG"; echo OK;;
+    paste)
+        [ "${FAIL_PASTE:-0}" = 0 ] || exit 1
+        jq -nc --arg address "$3" --arg text "${@: -1}" '{address:$address,text:$text}' >> "$PASTE_LOG"; echo OK;;
     read-screen)
         if [ "${AGY_DIALOG:-0}" = 1 ]; then echo '[cmux:dialog]'; fi
         printf '%s\n' '──────────' '> ' '──────────' 'auto · ready'
@@ -149,6 +151,57 @@ wait "$first" "$second"
 cmp "$scratch/answer-1" "$scratch/answer-2"
 jq -se --arg id "$race_id" '[.[] | select(.type == "answer" and .ref == $id)] | length == 1' "$BUS/bus.jsonl" >/dev/null
 echo 'ok - native event schema, answer routing, dedupe, inbox and thread'
+
+reply() { CMUX_SURFACE_ID="$CALLEE" cmux-municate answer "$@"; }
+callee_inbox() { CMUX_SURFACE_ID="$CALLEE" cmux-municate inbox --json; }
+append_old_answer() {
+    jq -c --arg id "$1" --arg ref "$2" --arg ask "$3" '
+        select(.id == $ask) | . + {id:$id,ref:$ref,from:.to,to:.from,type:"answer",status:"done",body:"legacy reply"}
+    ' "$BUS/bus.jsonl" > "$scratch/legacy-answer"
+    cat "$scratch/legacy-answer" >> "$BUS/bus.jsonl"
+}
+root_id="$(cmux-municate send callee 'shared thread')"
+ask_one="$(cmux-municate ask callee --ref "$root_id" first)"
+reply_one="$(reply "$ask_one" 'first reply')"
+ask_two="$(cmux-municate ask callee --ref "$root_id" second)"
+reply_two="$(reply "$ask_two" 'second reply')"
+[ "$reply_one" != "$reply_two" ]
+cmux-municate thread --json "$root_id" | jq -e --arg one "$ask_one" --arg two "$ask_two" '
+    map(.type) == ["send","ask","answer","ask","answer"] and .[2].ref == $one and .[4].ref == $two' >/dev/null
+callee_inbox | jq -e 'length == 0' >/dev/null
+expect_exit 1 cmux-municate answer "$reply_one" reversed
+expect_exit 1 reply "$root_id" invalid
+[ "$(reply "$ask_two" 'second reply' 2> "$scratch/receipt")" = "$reply_two" ]
+grep -Fxq "answer -> caller ($reply_two) duplicate" "$scratch/receipt"
+grep -Fq 'skipped delivery' "$scratch/receipt"
+! grep -q 'saved body was not updated' "$scratch/receipt" || fail 'equal body warned'
+[ "$(reply "$ask_two" 'changed reply' 2> "$scratch/receipt")" = "$reply_two" ]
+grep -Fq 'saved body was not updated' "$scratch/receipt"
+
+chain_ask="$(cmux-municate ask callee 'chain root')"
+chain_next="$(cmux-municate ask callee --ref "$chain_ask" 'parallel child of root ask')"
+chain_reply="$(reply "$chain_ask" 'chain reply')"
+callee_inbox | jq -e --arg id "$chain_next" 'map(.last.id) == [$id]' >/dev/null
+chain_next_reply="$(reply "$chain_next" 'chain second reply')"
+chain_third="$(cmux-municate ask callee --ref "$chain_reply" 'linked to an answer')"
+chain_third_reply="$(reply "$chain_third" 'chain third reply')"
+for delivered in "$reply_one" "$reply_two" "$chain_reply" "$chain_next_reply" "$chain_third_reply"; do
+    jq -se --arg id "$delivered" '[.[] | select(.text | contains(" · " + $id + "]"))] | length == 1' "$PASTE_LOG" >/dev/null
+done
+
+retry_ask="$(cmux-municate ask callee 'delivery retry')"
+cp "$BUS/bus.jsonl" "$scratch/before-answer"
+expect_exit 1 reply --redeliver "$retry_ask"
+expect_exit 2 reply --redeliver "$retry_ask" extra
+cmp "$scratch/before-answer" "$BUS/bus.jsonl"
+expect_exit 1 env FAIL_PASTE=1 CMUX_SURFACE_ID="$CALLEE" cmux-municate answer "$retry_ask" 'saved reply'
+grep -Fq 'was saved but not delivered; retry with:' "$scratch/error"
+retry_answer="$(jq -s -r 'last.id' "$BUS/bus.jsonl")"
+cp "$BUS/bus.jsonl" "$scratch/before-redeliver"
+[ "$(reply --redeliver "$retry_ask")" = "$retry_answer" ]
+cmp "$scratch/before-redeliver" "$BUS/bus.jsonl"
+jq -se --arg id "$retry_answer" 'any(.[]; (.text | contains($id) and endswith("\nsaved reply")))' "$PASTE_LOG" >/dev/null
+echo 'ok - per-ask routing and delivery, chained asks, retry safeguards and redelivery'
 
 long="$(printf '中%.0s' {1..80})"
 long_id="$(cmux-municate send callee send "$long")"
@@ -316,11 +369,32 @@ mkdir -p "$child_pending"
 open_id="$(cmux-municate ask agy-callee 'queued open ask')"
 closed_id="$(cmux-municate ask agy-callee 'queued closed ask')"
 CMUX_WORKSPACE_ID="$CHILD_WORKSPACE" CMUX_SURFACE_ID="$CALLEE_2" CMUX_MUNICATE_STATE_DIR="$BUS" cmux-municate answer "$closed_id" closed >/dev/null
+parallel_one="$(cmux-municate ask agy-callee --ref "$agy_id" 'first parallel ask')"
+parallel_two="$(cmux-municate ask agy-callee --ref "$agy_id" 'second parallel ask')"
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate answer "$parallel_one" closed >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate inbox --json | jq -e --arg one "$parallel_one" --arg two "$parallel_two" '
+    map(.last.id) | index($one) == null and index($two) != null' >/dev/null
+legacy_root="$(cmux-municate send agy-callee 'legacy root')"
+legacy_ask="$(cmux-municate ask agy-callee --ref "$legacy_root" 'legacy closed ask')"
+append_old_answer abcdef01 "$legacy_root" "$legacy_ask"
+legacy_next="$(cmux-municate ask agy-callee --ref "$legacy_root" 'ask after legacy answer')"
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate inbox --json | jq -e --arg old "$legacy_ask" --arg next "$legacy_next" '
+    map(.last.id) | index($old) == null and index($next) != null' >/dev/null
+cp "$BUS/bus.jsonl" "$scratch/before-legacy-retry"
+[ "$(CMUX_SURFACE_ID="$CALLEE_2" cmux-municate answer abcdef01 'legacy reply')" = abcdef01 ]
+[ "$(CMUX_SURFACE_ID="$CALLEE_2" cmux-municate answer --redeliver abcdef01)" = abcdef01 ]
+cmp "$scratch/before-legacy-retry" "$BUS/bus.jsonl"
 queue_fixture "$open_id" replay-open-ask
 queue_fixture "$closed_id" drop-closed-ask
 queue_fixture "$agy_id" replay-done-send
+queue_fixture "$parallel_one" drop-closed-parallel
+queue_fixture "$parallel_two" replay-open-parallel
+queue_fixture "$legacy_ask" drop-closed-legacy
+queue_fixture "$legacy_next" replay-open-after-legacy
 cmux-municate deliver --drain-agy "$CHILD_WORKSPACE" "$CALLEE_2" idle
 jq -se 'any(.[]; .text == "replay-open-ask") and any(.[]; .text == "replay-done-send") and all(.[]; .text != "drop-closed-ask")' "$PASTE_LOG" >/dev/null
+jq -se 'map(.text) | index("replay-open-parallel") != null and index("replay-open-after-legacy") != null and
+    index("drop-closed-parallel") == null and index("drop-closed-legacy") == null' "$PASTE_LOG" >/dev/null
 echo 'ok - four-level delivery routing and agy drain of pending sends and open asks'
 
 cmux-municate dismiss --delete-session oc-callee >/dev/null
@@ -522,6 +596,26 @@ expect_exit 1 cmux-municate --state-dir "$registry_fixture" send expired send te
 grep -q 'archived session.*has expired' "$scratch/error"
 jq -e 'has("expired") | not' "$registry_fixture/archived.json" >/dev/null
 echo 'ok - 30/24h/3d/60 pruning, protected asks, 5000 FIFO and revival'
+
+parallel_registry="$scratch/parallel-registry"
+seed_registry "$parallel_registry" 31
+jq -c '.meta["session-0"].registered_at = 1 | .meta["session-1"].registered_at = 1 |
+    .meta["session-2"].registered_at = 1' "$parallel_registry/sessions.json" > "$scratch/prepared"
+mv "$scratch/prepared" "$parallel_registry/sessions.json"
+jq -nc '
+    {from:"session-5",to:"session-4",ts:"2000-01-01T00:00:00Z",status:"done",type:"send",ref:null} as $base |
+    ($base + {id:"a0000000"}),
+    ($base + {id:"a0000001",ref:"a0000000",from:"session-0",status:"open",type:"ask"}),
+    ($base + {id:"a0000002",ref:"a0000000",from:"session-1",status:"open",type:"ask"}),
+    ($base + {id:"a0000003",ref:"a0000001",from:"session-4",to:"session-0",type:"answer"}),
+    ($base + {id:"b0000000"}),
+    ($base + {id:"b0000001",ref:"b0000000",from:"session-2",status:"open",type:"ask"}),
+    ($base + {id:"b0000002",ref:"b0000000",from:"session-4",to:"session-2",type:"answer"})
+' > "$parallel_registry/bus.jsonl"
+cmux-municate --state-dir "$parallel_registry" dismiss --all-in-channel >/dev/null
+jq -e '.sessions | has("session-1") and (has("session-0") or has("session-2") | not)' "$parallel_registry/sessions.json" >/dev/null
+jq -e 'keys == ["session-0","session-2"]' "$parallel_registry/archived.json" >/dev/null
+echo 'ok - pruning protects a same-root open ask and archives legacy-closed participants'
 
 probe_fixture="$scratch/probe-fixture"
 seed_registry "$probe_fixture" 13

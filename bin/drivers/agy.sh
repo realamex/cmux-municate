@@ -212,13 +212,8 @@ municate_agy_event_pending() {
     jq -e --argjson event "$event" --arg s "$surface" --arg r "$surface_ref" \
         '.sessions[$event.to] | . == $s or . == $r' "$bus/sessions.json" >/dev/null || return 1
     jq -e '.type == "ask"' <<< "$event" >/dev/null || return 0
-    jq -Rse --argjson event "$event" '
-        reduce (split("\n")[] | fromjson? | select(type == "object" and .id)) as $e ({roots:{}, last:{}, attempts:{}};
-            (.roots[$e.ref // ""] // $e.id) as $root |
-            .roots[$e.id] = $root | if $e.type != "send" then .last[$root] = $e else . end |
-            if $e.type == "ask" then .attempts[$root] = $e.id else . end) |
-        .roots[$event.id] as $root |
-        $root != null and .attempts[$root] == $event.id and (.last[$root].status == "open")
+    jq -Rse --argjson event "$event" "$MUNICATE_JQ_THREADS"'
+        events | event_index as $m | open_asks($m) | has($event.id)
     ' "$bus/bus.jsonl" >/dev/null
 }
 

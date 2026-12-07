@@ -8,10 +8,13 @@ set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
 
 usage() {
     echo 'usage: cmux-municate answer [--state-dir DIR] <id> [body... | --body-file PATH]'
+    echo '       cmux-municate answer [--state-dir DIR] --redeliver <id>'
     municate_common_usage
 }
+redeliver=0
 case "${1:-}" in
     -h|--help) usage; exit 0;;
+    --redeliver) [ $# -eq 2 ] && [[ "$2" != -* && -n "$2" ]] || { usage >&2; exit 2; }; redeliver=1; shift;;
     '') usage >&2; exit 2;;
 esac
 ref="$1"; shift
@@ -23,33 +26,46 @@ elif [ "${1:-}" = --body-file ]; then
     body_file="$2"
     shift 2
 fi
-municate_prepare_body "$body_file" "${*:-answer}"
+[ "$redeliver" -eq 1 ] || municate_prepare_body "$body_file" "${*:-answer}"
 municate_set_paths
 municate_need_existing
 municate_need_sessions
 from="$(municate_current_session)"
 [ -n "$from" ] || { echo "cmux-municate answer: this session is not registered — run 'cmux-municate init <your_name>' first" >&2; exit 1; }
-root_event=$(jq -Rsr --arg ref "$ref" '
-  def root($m;$e): if $e.ref==null then $e.id else root($m;$m[$e.ref]) end;
-  split("\n") | map(fromjson?) |
-  map(select(type=="object" and .id)) as $events | ($events|map({key:.id,value:.})|from_entries) as $m |
-  if $m[$ref]==null then null else $m[root($m;$m[$ref])] end
+target_event=$(jq -Rsc --arg ref "$ref" '
+    first(split("\n")[] | fromjson? | objects | select(.id == $ref)) // empty
 ' "$CMUX_MUNICATE_FILE")
-[ "$root_event" != null ] && [ -n "$root_event" ] || { echo "cmux-municate answer: unknown event id '$ref'" >&2; exit 1; }
-root=$(printf '%s' "$root_event" | jq -r .id)
-rfrom=$(jq -r .from <<< "$root_event")
-rto=$(jq -r .to <<< "$root_event")
-case "$from" in
-    "$rfrom") to="$rto";;
-    "$rto") to="$rfrom";;
-    *) echo 'cmux-municate answer: this session is not a participant in the root thread' >&2; exit 1;;
+[ -n "$target_event" ] || { echo "cmux-municate answer: unknown event id '$ref'" >&2; exit 1; }
+read -r target_type target_from target_to < <(jq -r '[.type,.from,.to] | @tsv' <<< "$target_event")
+target_ref="$ref"
+existing=""
+case "$target_type" in
+    ask)
+        case "$from" in
+            "$target_from") to="$target_to";;
+            "$target_to") to="$target_from";;
+            *) echo 'cmux-municate answer: this session is not a participant in the ask' >&2; exit 1;;
+        esac;;
+    answer)
+        [ "$target_from" = "$from" ] || { echo 'cmux-municate answer: only the original author can retry an answer' >&2; exit 1; }
+        target_ref="$(jq -r '.ref // empty' <<< "$target_event")"
+        to="$target_to"
+        existing="$target_event";;
+    *) echo 'cmux-municate answer: target must be an ask or your own answer' >&2; exit 1;;
 esac
+if [ "$redeliver" -eq 1 ] && [ -z "$existing" ]; then
+    existing="$(jq -Rsc --arg from "$from" --arg ref "$target_ref" '
+        last(split("\n")[] | fromjson? | objects |
+            select(.type == "answer" and .from == $from and .ref == $ref)) // empty
+    ' "$CMUX_MUNICATE_FILE")"
+    [ -n "$existing" ] || { echo "cmux-municate answer: no saved answer for '$target_ref' from '$from'" >&2; exit 1; }
+    to="$(jq -r .to <<< "$existing")"
+fi
 if [ "$to" != user ] && ! jq -e --arg n "$to" '.sessions | has($n)' "$CMUX_MUNICATE_SESSIONS_FILE" >/dev/null; then
     revival=0
     municate_revive "$to" || revival=$?
     case "$revival" in
-        2) echo "$AGENT_CMD: could not verify archived session '$to'" >&2; exit 1;;
-        3) exit 1;;
+        2) echo "$AGENT_CMD: could not verify archived session '$to'" >&2;;
     esac
 fi
 if [ -n "${CMUX_MUNICATE_ANSWER_RECIPIENT:-}" ]; then
@@ -61,23 +77,39 @@ if [ -n "${CMUX_MUNICATE_ANSWER_RECIPIENT:-}" ]; then
             address="$(municate_cmux_terminal "$address" | jq -r '.id')" || address=""
         fi
         [ -n "$address" ] && [ "$registered" = "$address" ] || {
-            echo "cmux-municate answer: recipient must be the root thread counterparty '$to'" >&2; exit 2;
+            echo "cmux-municate answer: recipient must be the counterparty '$to'" >&2; exit 2;
         }
     fi
 fi
-id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n'); ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-event=$(jq -nc --arg id "$id" --arg ts "$ts" --arg from "$from" --arg to "$to" --arg ref "$root" --arg cwd "$PWD" "${CMUX_MUNICATE_BODY_ARGS[@]}" \
-  '{id:$id,ts:$ts,from:$from,to:$to,type:"answer",ref:$ref,status:"done",cwd:$cwd,body:$body}')
-duplicate="$(municate_append_event "$event" dedupe-answer)"
+if [ "$redeliver" -eq 1 ]; then
+    event="$existing"
+    id="$(jq -r .id <<< "$event")"
+elif [ -z "$existing" ]; then
+    id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n'); ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    event=$(jq -nc --arg id "$id" --arg ts "$ts" --arg from "$from" --arg to "$to" --arg ref "$target_ref" --arg cwd "$PWD" "${CMUX_MUNICATE_BODY_ARGS[@]}" \
+      '{id:$id,ts:$ts,from:$from,to:$to,type:"answer",ref:$ref,status:"done",cwd:$cwd,body:$body}')
+    existing="$(municate_append_event "$event" dedupe-answer)"
+fi
 target_address=$(jq -r --arg n "$to" '.sessions[$n]//empty' "$CMUX_MUNICATE_SESSIONS_FILE")
-if [ -n "$duplicate" ]; then
+if [ "$redeliver" -eq 0 ] && [ -n "$existing" ]; then
+  duplicate="$(jq -r .id <<< "$existing")"
+  echo "cmux-municate answer: event ${target_ref:-$ref} already answered by $duplicate; skipped delivery" >&2
+  if ! jq -e "${CMUX_MUNICATE_BODY_ARGS[@]}" '.body == $body' <<< "$existing" >/dev/null; then
+    echo "cmux-municate answer: warning: saved body was not updated; use 'cmux-municate send $to --ref ${target_ref:-$ref} ...' to add context" >&2
+  fi
   municate_receipt answer "$to" "$duplicate" "$target_address" ' duplicate'
   echo "$duplicate"
   exit 0
 fi
 delivery_failed=0
-if [ "$to" != user ] && [ -n "$target_address" ]; then
-  municate_deliver_session "$target_address" "new answer id=$id from=$from" "$event" || delivery_failed=1
+if [ "$to" != user ]; then
+  if [ -z "$target_address" ] || ! municate_deliver_session "$target_address" "new answer id=$id from=$from" "$event"; then
+    delivery_failed=1
+    municate_forward_options
+    printf 'cmux-municate answer: event %s was saved but not delivered; retry with:' "$id" >&2
+    printf ' %q' cmux-municate answer "${CMUX_MUNICATE_FORWARD[@]}" --redeliver "$id" >&2
+    printf '\n' >&2
+  fi
 fi
 [ "$delivery_failed" -ne 0 ] || municate_receipt answer "$to" "$id" "$target_address"
 echo "$id"
