@@ -65,7 +65,7 @@ flowchart TD
 |---|---|---|
 | 适用 Harness | `agy`、`opencode-pane`、`claude`、`codex` 及任意声明式新增的终端 CLI | `opencode` |
 | `sessions.json` 地址 | `<CMUX_SURFACE_ID>`（UUID 或 `surface:N`） | `opencode:<ses_...>` |
-| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启骨架；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（强锁 `agent: "plan"`，3 次因果串行 API 调用）；按 `spawn_cwd: "~"` 统一归属 `$HOME`，复用已有 `$HOME` 工作区，仅无匹配 TUI 时自动拉起一个（不注入 `CMUX_MUNICATE_STATE_DIR`） |
+| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启骨架，并在解析出新工作区后 best-effort 重排至源会话正下方；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（强锁 `agent: "plan"`，3 次因果串行 API 调用）；按 `spawn_cwd: "~"` 统一归属 `$HOME`，复用已有 `$HOME` 工作区，仅无匹配 TUI 时自动拉起一个（不注入 `CMUX_MUNICATE_STATE_DIR`） |
 | 唤醒投递 | `cmux paste --submit`；单行 ≤ 200B 且无控制符内联，超限或多行落盘 `messages/<id>.md` + 50 字首行摘要 | `opencode api session.prompt`（`delivery: "queue"`）；≤ 32 KB 空行区隔全量内联，超限落盘 + 首行摘要 |
 | 忙时与弹窗保护 | `agy` 驱动结合 Hook 状态机（`idle`/`busy`/`blocked`）与 `───` 分隔线屏读，草稿/弹窗落盘 `pending/` 等空闲自动排空；通用驱动失败后 60 秒异步补投 | OpenCode Server 原生队列，当前回合结束自动消费 |
 | 会话关闭（`cmux-municate dismiss`） | 先调 `cmux close-surface`；若为独立工作区最后窗格（`Cannot close the last surface`），自动反查所属工作区并带 `--force` 调用 `cmux close-workspace`；真实关闭失败保留注册 | 默认仅注销不删会话；显式传 `--delete-session` 调 `session.remove` |
@@ -84,6 +84,10 @@ flowchart TD
   3. 无 `.meta` 但存在 `pending/<workspace>/<surface>.state` → `agy` 驱动；
   4. 其余 → `generic` 驱动。
 - **未闭合提问与 `agy` 队列排空**：收件箱、队列和注册表归档保护共用按 `ask.id` 的判定；非 `ask` 根级旧回复按协议的历史规则解析。`municate_agy_event_pending()` 校验 `sessions.json` 中的目标归属后，仅对 `ask` 检查该条提问是否仍未闭合；`send` 不受闭合状态影响。
+- **新工作区落位重排（`route: "cmux"`）**：
+  - `cmux new-workspace` 默认按当前 UI 聚焦工作区插入；为避免后台派生受焦点漂移影响，`bin/drivers/generic.sh` 的 `municate_cmux_place_workspace()` 在 `new_workspace=1` 并解析出新工作区 UUID 后，优先用 `CMUX_SURFACE_ID` 在 `system.tree` 反查源工作区 UUID 与所属 `window.id`（未命中时再回退校验 `CMUX_WORKSPACE_ID` 存在于 `.windows[].workspaces[]`，避免 pane 移动后环境变量过时或误将 window ID 当作工作区）。
+  - 仅当源工作区与新工作区同属一个 `window.id` 且两者 UUID 不同时，统一传 UUID best-effort 执行 `cmux reorder-workspace --workspace <new_ws> --after <source_ws>`；命令失败或旧版 `cmux` 不支持时静默降级，不阻塞 `spawn`。
+  - 不额外处理 Workspace Group 归组；源工作区为 pinned 时沿用 cmux 行为落到未置顶区首行；同源连续派生呈 LIFO 顺序；`bin/drivers/opencode.sh` 工作区拉起行为保持不变。
 - **OpenCode 统一派发目录与工作区复用**：
   - `harness_info.opencode` 默认声明 `"spawn_cwd": "~"`（`bin/lib/core.sh` 的 `agent_harness_spawn_cwd()` 展开为归一化 `$HOME` 传给 `session.create` 的 `location.directory`，`agy` 仍跟随 `$PWD`），统一归属 `~` 主 Resume 列表（环境纪律：不要在 `~` 根目录放 `AGENTS.md`，子仓库嵌套 `AGENTS.md` 由 OpenCode 按路径懒加载）。
   - `bin/drivers/opencode.sh` 通过 `agent_opencode_has_live_tui()`（`system.tree` + 单次 `ps -eo pid=,tty=,args=` 纯 Bash `case` 匹配，排除 `mini` 等非分页子命令 + 位置参数 / `lsof -n -P` 核验真实目录，约 65ms）三态检测活跃 TUI：存在匹配 `~` 的 TUI 直接复用；确认缺失时自动 `cmux new-workspace --name OpenCode --cwd "$target_dir" --focus false --command "<opencode> --session <sid>"`（严禁注入 `CMUX_MUNICATE_STATE_DIR`）；无头环境跳过拉起。

@@ -151,6 +151,26 @@ generic_wait_ready() {
     return 1
 }
 
+municate_cmux_place_workspace() {
+    local workspace="$1" source
+    source="$(
+        municate_cmux_tree | jq -er --arg new "$workspace" \
+            --arg surface "${CMUX_SURFACE_ID:-}" --arg fallback "${CMUX_WORKSPACE_ID:-}" \
+            --arg uuid "^${municate_uuid_pattern}$" '
+            def workspaces:
+                .windows[] | .id as $window | .workspaces[]? | {window:$window, workspace:.};
+            (first(workspaces | select($surface != "" and
+                any(.workspace.panes[]?.surfaces[]?; .id == $surface or .ref == $surface))) //
+             first(workspaces | select(.workspace.id == $fallback))) as $source |
+            first(workspaces | select(.workspace.id == $new)) as $child |
+            select(($new | test($uuid)) and ($child.window | strings | length > 0) and
+                $child.window == $source.window and $new != $source.workspace.id) |
+            $source.workspace.id | strings | select(test($uuid))
+        '
+    )" 2>/dev/null || return 0
+    cmux reorder-workspace --workspace "$workspace" --after "$source" >/dev/null 2>&1 || true
+}
+
 generic_spawn() {
     local effort_flag effort mode_flag mode backend validation_driver validation_launch model_fallback=false
     local prompt_style launch launch_cmd model_flag model_style launch_word launch_args model_json
@@ -266,6 +286,7 @@ generic_spawn() {
 
     if [ "$new_workspace" -eq 1 ]; then
         new_surface="$(jq -er 'first(.panes[] | select(.dock_scope == null) | .surfaces[] | select(.type == "terminal") | .id)' <<< "$workspace")"
+        municate_cmux_place_workspace "$workspace_id"
     else
         workspace_args=()
         [ -z "$workspace_id" ] || workspace_args=(--workspace "$workspace_id")

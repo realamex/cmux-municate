@@ -2,7 +2,7 @@
 
 ## 安装
 
-需要 `cmux`、`jq`、`bash`，以及至少一套可由命令行启动的 Harness。`~/.local/bin` 应在 `PATH` 中。`cmux` 需支持 `rpc system.tree`、`paste --submit` 和 `new-workspace --command/--env`。
+需要 `cmux`、`jq`、`bash`，以及至少一套可由命令行启动的 Harness。`~/.local/bin` 应在 `PATH` 中。`cmux` 需支持 `rpc system.tree`、`paste --submit` 和 `new-workspace --command/--env`（若支持 `reorder-workspace`，`route: "cmux"` 新派生工作区会自动重排至源会话正下方，不支持时静默降级）。
 
 | 命令 | 行为 |
 | --- | --- |

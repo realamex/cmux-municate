@@ -9,6 +9,7 @@ export CMUX_MUNICATE_CONFIG_FILE="$scratch/config.json"
 export API_LOG="$scratch/api" PASTE_LOG="$scratch/paste" WORKSPACE_LOG="$scratch/workspace"
 export CMUX_LOG="$scratch/cmux-log"
 export CMUX_WORKSPACE_ID=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+export SOURCE_WINDOW=cccccccc-cccc-cccc-cccc-cccccccccccc
 export CMUX_SURFACE_ID=11111111-1111-1111-1111-111111111111
 export CALLEE=22222222-2222-2222-2222-222222222222
 export CALLEE_2=33333333-3333-3333-3333-333333333333
@@ -28,17 +29,29 @@ printf '%s\n' "$*" >> "$CMUX_LOG"
 case "$1" in
     rpc)
         child=""; [ ! -s "$WORKSPACE_LOG" ] || child="$CHILD_WORKSPACE"
-        jq -nc --arg ws "$CMUX_WORKSPACE_ID" --arg child "$child" --arg tty "${OPENCODE_TEST_TTY:-}" --arg a 11111111-1111-1111-1111-111111111111 \
+        jq -nc --arg ws "${CMUX_FIXTURE_WORKSPACE:-$CMUX_WORKSPACE_ID}" --arg child "$child" \
+            --arg window "$SOURCE_WINDOW" --arg child_window "${CMUX_FIXTURE_CHILD_WINDOW:-$SOURCE_WINDOW}" \
+            --arg tty "${OPENCODE_TEST_TTY:-}" --arg a 11111111-1111-1111-1111-111111111111 \
             --arg b "$CALLEE" --arg c "$CALLEE_2" --arg d "$DIRECT" '
-            {windows:[{workspaces:([{id:$ws,ref:"workspace:1",title:"fixture",panes:[{surfaces:
+            {windows:[{id:$window,workspaces:[{id:$ws,ref:"workspace:1",title:"fixture",panes:[{surfaces:
                 ([$a,$b,$c,$d] | to_entries | map({id:.value,ref:("surface:"+((.key+1)|tostring)),type:"terminal"} +
                     (if .key == 0 and $tty != "" then {tty:$tty} else {} end)) |
-                 map(select($child == "" or .id != $c)))}]}] +
-                 (if $child == "" then [] else [{id:$child,ref:"workspace:2",title:"child",panes:[{surfaces:[{id:$c,ref:"surface:3",type:"terminal"}]}]}] end))}]}'
+                 map(select($child == "" or .id != $c)))}]}]}]} |
+            if $child == "" then . else
+                {id:$child,ref:"workspace:2",title:"child",panes:[{surfaces:[{id:$c,ref:"surface:3",type:"terminal"}]}]} as $workspace |
+                if $window == $child_window then .windows[0].workspaces += [$workspace]
+                else .windows += [{id:$child_window,workspaces:[$workspace]}] end
+            end'
         ;;
     identify) echo '{"caller":{"pane_ref":"pane:1"}}';;
     new-surface|new-split) echo surface:3;;
     new-workspace) printf '%s\n' "$@" > "$WORKSPACE_LOG"; echo workspace:2;;
+    reorder-workspace)
+        if [ "${FAIL_REORDER_WORKSPACE:-0}" = 1 ]; then
+            echo 'Unknown command: reorder-workspace' >&2
+            exit 1
+        fi
+        ;;
     paste)
         [ "${FAIL_PASTE:-0}" = 0 ] || exit 1
         jq -nc --arg address "$3" --arg text "${@: -1}" '{address:$address,text:$text}' >> "$PASTE_LOG"; echo OK;;
@@ -276,6 +289,32 @@ cmux-municate spawn --profile=Team.exec --no-say legacy-callee >/dev/null
 jq -e '.meta["legacy-callee"].harness == "custom"' "$BUS/sessions.json" >/dev/null
 cmux-municate dismiss --keep-pane legacy-callee >/dev/null
 echo 'ok - single config merge, legacy reminder and alias, default role, missing Harness and generic dispatch'
+
+expect_workspace_placement() {
+    local name="$1" expected="$2"; shift 2
+    local log="$scratch/$name.cmux" state="$scratch/$name.state"
+    CMUX_LOG="$log" WORKSPACE_LOG="$scratch/$name.workspace" CMUX_FIXTURE_WORKSPACE="$CMUX_WORKSPACE_ID" \
+        env "$@" cmux-municate --state-dir "$state" spawn --as custom --new-workspace --no-say "$name" \
+        > "$scratch/$name.stdout" 2> "$scratch/$name.stderr"
+    grep -Fxq "cmux-municate spawn: $name -> $CALLEE_2" "$scratch/$name.stdout"
+    [ ! -s "$scratch/$name.stderr" ] || fail "$name emitted stderr"
+    jq -e --arg name "$name" --arg surface "$CALLEE_2" '
+        .sessions[$name] == $surface and .meta[$name].route == "cmux"' "$state/sessions.json" >/dev/null
+    if [ "$expected" = reorder ]; then
+        [ "$(grep '^reorder-workspace ' "$log")" = "reorder-workspace --workspace $CHILD_WORKSPACE --after $CMUX_WORKSPACE_ID" ] ||
+            fail "$name did not reorder exactly once using workspace UUIDs"
+    else
+        ! grep -q '^reorder-workspace ' "$log" || fail "$name unexpectedly reordered a workspace"
+    fi
+}
+expect_workspace_placement placement-same-window reorder
+expect_workspace_placement placement-surface-first reorder CMUX_SURFACE_ID=surface:1 CMUX_WORKSPACE_ID="$CHILD_WORKSPACE"
+expect_workspace_placement placement-fallback reorder CMUX_SURFACE_ID=surface:99
+expect_workspace_placement placement-window-id skip CMUX_SURFACE_ID=surface:99 CMUX_WORKSPACE_ID="$SOURCE_WINDOW"
+expect_workspace_placement placement-cross-window skip CMUX_FIXTURE_CHILD_WINDOW=dddddddd-dddd-dddd-dddd-dddddddddddd
+expect_workspace_placement placement-self skip CMUX_SURFACE_ID=surface:99 CMUX_WORKSPACE_ID="$CHILD_WORKSPACE"
+expect_workspace_placement placement-legacy reorder FAIL_REORDER_WORKSPACE=1
+echo 'ok - workspace placement, source precedence, same-window guard, and silent legacy fallback'
 
 : > "$API_LOG"
 WORKSPACE_LOG="$scratch/oc-workspace" cmux-municate spawn --as opencode --role exec --model fixture/model --task '--api task' oc-callee
