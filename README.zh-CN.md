@@ -6,7 +6,7 @@
 
 ## 核心功能
 
-- **跨 Harness、跨工作区协作**：用统一的 `cmux-municate` 入口打通 OpenCode、`agy`、Claude Code、Codex 及自定义终端 Harness；默认走单机全局通道跨工作区互通，也可用 `--channel <slug>` 隔离独立协作。
+- **跨 Harness、跨工作区协作**：用统一的 `cmux-municate` 入口打通 OpenCode、`agy`、Grok Build、Claude Code、Codex 及自定义终端 Harness；默认走单机全局通道跨工作区互通，也可用 `--channel <slug>` 隔离独立协作。
 - **四动词极简协作流（`spawn` / `ask` / `answer` / `send`）**：一条 `spawn` 完成拉起子会话与投递首条简报，`ask` 发起独立问答或只读复审，`answer` 自动定位对端并幂等去重回复，`send` 发送单向通知。
 - **默认人在回路门禁**：OpenCode 经 API 路由派生并锁定 `plan` 模式启动、复用已有工作区不产生冗余窗口；复审通过后保留会话承接跟进，仅在显式执行 `dismiss` 时清理。
 - **单文件声明式配置**：通过 `~/.config/cmux-municate/config.json` 集中管理各角色默认 Harness、模型与驱动，支持 `--as` / `--model` 临时覆盖，用 `cmux-municate config` 一键查看生效配置。
@@ -51,6 +51,7 @@ cmux-municate roster --probe
   ```json
   {"userSettings":{"globalPermissionGrants":{"allow":["command(cmux-municate)"]}}}
   ```
+- **Grok Build**：运行 `./install.sh --install-grok-hooks` 安装忙时排队 Hook（写入 `~/.grok/hooks/cmux-municate.json`），并在 `~/.grok/trusted_folders.toml` 中预先信任 `spawn_cwd`（如 `~`）。
 - **Claude Code**：如需放行，向设置中合并：
   ```json
   {"permissions":{"allow":["Bash(cmux-municate *)"]}}

@@ -52,10 +52,10 @@ agy_try_paste() {
 
 agy_deliver() {
     local surface="$1" text="$2" event="$3" workspace="$4"
-    municate_agy_enqueue "$workspace" "$surface" "$text" "$event" "$(municate_agy_pending_dir "$workspace")/$surface.state"
+    municate_hook_enqueue agy "$workspace" "$surface" "$text" "$event" "$(municate_pending_dir "$workspace")/$surface.state"
 }
 
-municate_agy_pending_dir() {
+municate_pending_dir() {
     printf '%s/cmux-municate/pending/%s\n' "$(municate_state_home)" "$1"
 }
 
@@ -63,7 +63,7 @@ municate_agy_hook() (
     local hook="$1" payload="$2" workspace="${CMUX_WORKSPACE_ID:-}" surface="${CMUX_SURFACE_ID:-}"
     local dir state_file tmp conversation state previous
     [[ "$workspace" =~ ^[[:xdigit:]-]+$ && "$surface" =~ ^[[:xdigit:]-]+$ ]] || return 0
-    dir="$(municate_agy_pending_dir "$workspace")"
+    dir="$(municate_pending_dir "$workspace")"
     state_file="$dir/$surface.state"
     conversation="$(jq -r '.conversationId // empty | strings' <<< "$payload" 2>/dev/null || true)"
     if [ -z "$conversation" ]; then
@@ -109,10 +109,10 @@ municate_agy_hook() (
     esac
 )
 
-municate_agy_enqueue() (
-    local workspace="$1" surface="$2" text="$3" event="$4" state="$5" dir bus key id tmp status=0
+municate_hook_enqueue() (
+    local driver="$1" workspace="$2" surface="$3" text="$4" event="$5" state="$6" dir bus key id tmp status=0
     [[ "$workspace" =~ ^[[:xdigit:]-]+$ && "$surface" =~ ^[[:xdigit:]-]+$ ]] || return 1
-    dir="$(municate_agy_pending_dir "$workspace")"
+    dir="$(municate_pending_dir "$workspace")"
     bus="$(cd "$CMUX_MUNICATE_DIR" && pwd -P)" || return 1
     mkdir -p "$dir" || return 1
     AGENT_OPERATION_LOCKS=()
@@ -130,7 +130,7 @@ municate_agy_enqueue() (
     if [ -f "${pending[0]}" ]; then
         status=1
     else
-        agy_try_paste "$surface" "$text" "$state" true || status=$?
+        "${driver}_try_paste" "$surface" "$text" "$state" true || status=$?
     fi
     case "$status" in
         0) return 0;;
@@ -146,21 +146,33 @@ municate_agy_enqueue() (
         return 1
     fi
     municate_cmux_refresh_badge "$workspace" "$dir"
-    nohup "$CMUX_MUNICATE_BIN" deliver --drain-agy "$workspace" "$surface" retry </dev/null >/dev/null 2>&1 &
+    nohup "$CMUX_MUNICATE_BIN" deliver "--drain-$driver" "$workspace" "$surface" retry </dev/null >/dev/null 2>&1 &
     disown 2>/dev/null || true
     echo "${AGENT_CMD}: delivery deferred for $surface: $text" >&2
 )
 
 # Returns 0 when nothing is waiting, 1 on a protected/temporarily unavailable surface.
-municate_agy_drain() (
-    local workspace="$1" surface="$2" mode="$3" dir file bus text event status tree surface_ref tmp waiting=0 now
+municate_agy_drain() {
+    municate_hook_drain agy "$1" "$2" "$3" "$2.state"
+}
+
+municate_hook_drain() (
+    local driver="$1" workspace="$2" surface="$3" mode="$4" state_name="$5"
+    local dir file bus text event status tree surface_ref tmp waiting=0 now state_lock=""
     [[ "$workspace" =~ ^[[:xdigit:]-]+$ && "$surface" =~ ^[[:xdigit:]-]+$ ]] || return 2
-    dir="$(municate_agy_pending_dir "$workspace")"
+    dir="$(municate_pending_dir "$workspace")"
     [ -d "$dir" ] || return 0
     AGENT_OPERATION_LOCKS=()
     AGENT_OPERATION_OWNER=""
     agent_operation_lock "$dir/lock" 60 || return 1
-    if [ "$mode" != ended ]; then
+    if [ "$mode" = ended ] && [ "$driver" = grok ]; then
+        state_lock="$dir/$state_name.lock"
+        agent_operation_lock "$state_lock" || return 1
+        # A new SessionStart may have superseded this detached teardown.
+        if [ -f "$dir/$state_name" ] && ! jq -e '.state == "ended"' "$dir/$state_name" >/dev/null; then
+            return 0
+        fi
+    elif [ "$mode" != ended ]; then
         tree="$(municate_cmux_tree 2>/dev/null)" || return 1
         surface_ref="$(jq -er --arg w "$workspace" --arg s "$surface" '
             first(.windows[].workspaces[] | select(.id == $w) | .panes[].surfaces[] | select(.id == $s) | (.ref // .id))
@@ -172,14 +184,14 @@ municate_agy_drain() (
         bus="$(jq -er '.bus' "$file")" || continue
         event="$(jq -c '.event // empty' "$file")" || continue
         if [ "$mode" = ended ] || [ ! -f "$bus/bus.jsonl" ] ||
-            ! municate_agy_event_pending "$bus" "$surface" "$surface_ref" "$event"; then
+            ! municate_event_pending "$bus" "$surface" "$surface_ref" "$event"; then
             rm -f "$file"
             continue
         fi
         text="$(jq -er '.text' "$file")" || continue
         status=0
         if [ "$waiting" -eq 0 ]; then
-            agy_try_paste "$surface" "$text" "$dir/$surface.state" || status=$?
+            "${driver}_try_paste" "$surface" "$text" "$dir/$state_name" || status=$?
         else
             status=1
         fi
@@ -201,12 +213,13 @@ municate_agy_drain() (
     done < <(if [ -f "${pending[0]}" ]; then
         jq -nr '[inputs | {file:input_filename, at:.queued_at}] | sort_by(.at)[] | .file' "${pending[@]}"
     fi)
-    [ "$mode" != ended ] || rm -f "$dir/$surface.state"
+    [ "$mode" != ended ] || rm -f "$dir/$state_name"
+    if [ -n "$state_lock" ]; then agent_operation_unlock "$state_lock"; fi
     municate_cmux_refresh_badge "$workspace" "$dir"
     return "$waiting"
 )
 
-municate_agy_event_pending() {
+municate_event_pending() {
     local bus="$1" surface="$2" surface_ref="$3" event="$4"
     [ -n "$event" ] || return 0
     jq -e --argjson event "$event" --arg s "$surface" --arg r "$surface_ref" \

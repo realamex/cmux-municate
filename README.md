@@ -6,7 +6,7 @@ A lightweight, pure-CLI multi-session messaging and orchestration tool for termi
 
 ## Core features
 
-- **Cross-harness & cross-workspace messaging:** Coordinate OpenCode, `agy`, Claude Code, Codex, and custom CLI harnesses through one `cmux-municate` entry point. Works across `cmux` workspaces on a default machine-wide channel, or isolate tasks with `--channel <slug>`.
+- **Cross-harness & cross-workspace messaging:** Coordinate OpenCode, `agy`, Grok Build, Claude Code, Codex, and custom CLI harnesses through one `cmux-municate` entry point. Works across `cmux` workspaces on a default machine-wide channel, or isolate tasks with `--channel <slug>`.
 - **Four-verb workflow (`spawn` / `ask` / `answer` / `send`):** Launch a child session with its initial brief in one step (`spawn`), open threaded Q&A or read-only review requests (`ask`), reply with automatic peer routing and idempotent deduplication (`answer`), or deliver one-way notices (`send`).
 - **Human-in-the-loop by default:** OpenCode sessions launch over the API route locked to `plan` mode—reusing live workspaces without workspace leaks—and stay alive for follow-ups until you explicitly run `dismiss`.
 - **Single-file declarative config:** Configure per-role default harnesses, models, and drivers in `~/.config/cmux-municate/config.json`, override per call with `--as` / `--model`, and inspect effective settings via `cmux-municate config`.
@@ -57,6 +57,7 @@ sessions stay in history unless explicitly deleted.
   ```json
   {"userSettings":{"globalPermissionGrants":{"allow":["command(cmux-municate)"]}}}
   ```
+- **Grok Build:** Run `./install.sh --install-grok-hooks` to install busy-queue lifecycle hooks into `~/.grok/hooks/cmux-municate.json`, and trust the configured `spawn_cwd` (for example `~`) in `~/.grok/trusted_folders.toml`.
 - **Claude Code:** Merge the following into your settings if you want to allow the CLI:
   ```json
   {"permissions":{"allow":["Bash(cmux-municate *)"]}}

@@ -177,12 +177,19 @@ generic_spawn() {
     local workspace_id target_dir direct_launch initial_id workspace_args
     local event_pattern prompt_command prompt_option workspace_output ws_out workspace attempts i
     local new_surface split_args surf_out pane_args caller_pane surface_ref boot_line
+    local context_window=""
     local child_channel="" child_state_dir=""
     case "${CMUX_MUNICATE_FORWARD[0]}" in
         --channel) if [ "${CMUX_MUNICATE_FORWARD[1]}" != default ]; then child_channel="${CMUX_MUNICATE_FORWARD[1]}"; fi;;
         --state-dir) child_state_dir="${CMUX_MUNICATE_FORWARD[1]}";;
     esac
     local requested_workspace="$target_workspace"
+    if [ "$driver" = grok ]; then
+        context_window="$(agent_config_json | jq -r --arg h "$harness" --argjson role "$role_settings" '
+            ($role.context_window | select(. != "")) // .harness_info[$h].default_context_window // "" |
+            tostring | if test("[[:cntrl:]]") then error("context_window contains control characters") else . end
+        ')" || return 2
+    fi
     effort_flag="$(agent_harness_field "$harness" effort_flag)"
     effort="$(jq -r '.effort // empty' <<< "$role_settings")"
     mode_flag="$(agent_harness_field "$harness" mode_flag)"
@@ -352,6 +359,14 @@ generic_spawn() {
         id="$(send_first_task "$new_surface")" || status=$?
     elif [ "$no_say" -eq 0 ]; then
         municate_deliver_session "$new_surface" "${say:-You are '$name' on the cmux bus. Run cmux-municate roster to see available sessions.}" || status=$?
+    fi
+    if [ "$status" -eq 0 ] && [ -n "$context_window" ]; then
+        if [ -z "$workspace_id" ]; then
+            workspace_id="$(municate_cmux_tree | jq -er --arg s "$new_surface" '
+                first(.windows[].workspaces[] | select(any(.panes[].surfaces[]; .id == $s or .ref == $s)) | .id)
+            ')" || return 1
+        fi
+        grok_deliver "$new_surface" "/context-window $context_window" '' "$workspace_id" || status=$?
     fi
     printf 'cmux-municate spawn: %s -> %s%s\n' "$name" "$new_surface" "${id:+ (event $id)}"
     return "$status"

@@ -13,25 +13,28 @@ if [ "${1:-}" = --retry-doorbell ]; then
     municate_cmux_retry_doorbell "$2" "$3" "$4" "${5:-}" "${6:-}"
     exit
 fi
-if [ "${1:-}" = --drain-agy ]; then
+if [ "${1:-}" = --drain-agy ] || [ "${1:-}" = --drain-grok ]; then
     [ "$#" -eq 4 ] || exit 2
+    drain="municate_${1#--drain-}_drain"
     # Stop is delivered before the prompt has necessarily redrawn. Keep the
     # hook nonblocking and let the protected paste path handle the transition.
     case "$4" in
         retry) deadline=$((SECONDS + 62));;
         idle) deadline=$((SECONDS + 3));;
-        ended) municate_agy_drain "$2" "$3" ended; exit;;
+        ended) "$drain" "$2" "$3" ended; exit;;
         *) exit 2;;
     esac
-    until municate_agy_drain "$2" "$3" "$4" || [ "$SECONDS" -ge "$deadline" ]; do
+    until "$drain" "$2" "$3" "$4" || [ "$SECONDS" -ge "$deadline" ]; do
         sleep 1
     done
     exit
 fi
-if [ "${1:-}" = --agy-hook ]; then
+if [ "${1:-}" = --agy-hook ] || [ "${1:-}" = --grok-hook ]; then
     [ "$#" -eq 2 ] || exit 2
+    driver="${1#--}"
+    driver="${driver%-hook}"
     payload="$(cat)"
-    municate_agy_hook "$2" "$payload" >/dev/null 2>&1 || true
+    "municate_${driver}_hook" "$2" "$payload" >/dev/null 2>&1 || true
     printf '{}\n'
     exit
 fi
@@ -43,5 +46,5 @@ if [ "${1:-}" = --initial-prompt ]; then
     exit
 fi
 
-echo 'usage: cmux-municate deliver --agy-hook | --drain-agy | --retry-doorbell | --initial-prompt' >&2
+echo 'usage: cmux-municate deliver --agy-hook | --grok-hook | --drain-agy | --drain-grok | --retry-doorbell | --initial-prompt' >&2
 exit 2

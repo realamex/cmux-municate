@@ -54,8 +54,19 @@ case "$1" in
         ;;
     paste)
         [ "${FAIL_PASTE:-0}" = 0 ] || exit 1
+        if [ "${GROK_DRAFT:-0}" = 1 ]; then
+            echo 'holds text someone is typing' >&2; exit 1
+        fi
         jq -nc --arg address "$3" --arg text "${@: -1}" '{address:$address,text:$text}' >> "$PASTE_LOG"; echo OK;;
     read-screen)
+        if [ "${GROK_SCREEN:-0}" = 1 ]; then
+            draft=""; cancel=""
+            if [ "${GROK_SCREEN_PLACEHOLDER:-0}" = 1 ]; then draft='Build anything'; fi
+            if [ "${GROK_SCREEN_DRAFT:-0}" = 1 ]; then draft='draft'; fi
+            if [ "${GROK_SCREEN_BUSY:-0}" = 1 ]; then cancel='Ctrl+c:cancel │ '; fi
+            printf '%s\n' '╭────╮' "│ ❯ $draft │" '╰──── Grok 4.7 Fast (medium) · default ─╯' "Shift+Tab:mode │ ${cancel}Ctrl+.:shortcuts"
+            exit 0
+        fi
         if [ "${AGY_DIALOG:-0}" = 1 ]; then echo '[cmux:dialog]'; fi
         printf '%s\n' '──────────' '> ' '──────────' 'auto · ready'
         ;;
@@ -117,6 +128,19 @@ case "$1" in
     *) exit 2;;
 esac
 AGY
+cat > "$scratch/bin/grok" <<'GROK'
+#!/usr/bin/env bash
+if [ "$1" = models ]; then
+    case "${GROK_CATALOG:-ok}" in
+        fail) echo '  - grok-fixture'; exit 1;;
+        empty) exit 0;;
+        banner) echo 'Default model: grok-fixture'; exit 0;;
+    esac
+    printf 'Default model: not-a-model\nAvailable models:\n  - grok-fixture\n  * grok-default (default)\n'
+else
+    printf '%s\n' "$@" > "$INITIAL_PROMPT_LOG"
+fi
+GROK
 cat > "$scratch/bin/ps" <<'PS'
 #!/usr/bin/env bash
 if [ -z "${OPENCODE_TEST_TTY:-}" ]; then exec /bin/ps "$@"; fi
@@ -225,7 +249,7 @@ jq -se 'any(.[]; .text | endswith("\nshort note"))' "$PASTE_LOG" >/dev/null
 touch "$scratch/harnesses.json" "$scratch/profiles.json"
 cmux-municate config 2> "$scratch/config-warning" | jq -e --arg file "$CMUX_MUNICATE_CONFIG_FILE" '
     .config_file == $file and .default_role == "exec" and
-    (.harness_info | keys == ["agy","claude","codex","opencode","opencode-pane"])
+    (.harness_info | keys == ["agy","claude","codex","grok","opencode","opencode-pane"])
 ' >/dev/null
 [ "$(grep -c 'legacy harnesses.json or profiles.json' "$scratch/config-warning")" -eq 1 ]
 printf '%s\n' '{bad JSON' > "$CMUX_MUNICATE_CONFIG_FILE"
@@ -584,6 +608,147 @@ cmux-municate dismiss agy-base >/dev/null
 expect_exit 2 cmux-municate spawn --role agy --model unavailable --no-say agy-explicit-invalid
 echo 'ok - agy role-to-Harness fallback, catalog variants, and mode precedence'
 
+update_config '
+    .roles.grok = {default_harness:"grok",harnesses:{grok:{model:"missing",effort:"medium"}}} |
+    .harness_info.grok.default_model = "grok-default"
+'
+cmux-municate spawn --role grok --mode plan --task 'grok direct prompt' grok-callee 2> "$scratch/grok-warning"
+grep -q "grok model 'missing' unavailable" "$scratch/grok-warning"
+launch="$(awk 'previous == "--command" { print; exit } { previous=$0 }' "$WORKSPACE_LOG")"
+[[ "$launch" == *'--model grok-default --reasoning-effort medium --permission-mode plan'* ]]
+bash -c "$launch"
+grep -q 'grok direct prompt' "$INITIAL_PROMPT_LOG"
+jq -e '.meta["grok-callee"] | .model == "grok-default" and .model_fallback' "$BUS/sessions.json" >/dev/null
+cmux-municate dismiss grok-callee >/dev/null
+expect_exit 2 cmux-municate spawn --role grok --model not-a-model --no-say grok-bad-model
+GROK_CATALOG=fail cmux-municate spawn --role grok --model grok-fixture --no-say grok-explicit 2> "$scratch/grok-warning" >/dev/null
+grep -q 'passing --model to grok without validation' "$scratch/grok-warning"
+grep -q -- '--model grok-fixture --reasoning-effort medium' "$WORKSPACE_LOG"
+cmux-municate dismiss grok-explicit >/dev/null
+for catalog in fail empty banner; do
+    GROK_CATALOG="$catalog" cmux-municate spawn --role grok --no-say grok-fallback 2> "$scratch/grok-warning" >/dev/null
+    grep -q 'using CLI default' "$scratch/grok-warning"
+    ! grep -q -- ' --model ' "$WORKSPACE_LOG" || fail 'unavailable Grok catalog kept an implicit model'
+    grep -q -- '--reasoning-effort medium' "$WORKSPACE_LOG"
+    cmux-municate dismiss grok-fallback >/dev/null
+done
+cmux-municate spawn --role grok --no-say grok-callee 2> "$scratch/grok-warning" >/dev/null
+echo 'ok - Grok catalog parsing, explicit model handling, fallback and positional launch'
+
+# Capture detached commands; run their drain entry point explicitly for deterministic assertions.
+mkdir -p "$scratch/grok-async"
+export GROK_DRAIN_LOG="$scratch/grok-drains"
+cat > "$scratch/grok-async/nohup" <<'NOHUP'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GROK_DRAIN_LOG"
+NOHUP
+chmod +x "$scratch/grok-async/nohup"
+grok_async() {
+    PATH="$scratch/grok-async:$PATH" CMUX_MUNICATE_NO_ASYNC_NOTIFY=0 "$@"
+}
+grok_hook() {
+    CMUX_WORKSPACE_ID="$CHILD_WORKSPACE" CMUX_SURFACE_ID="$CALLEE_2" \
+        grok_async cmux-municate deliver --grok-hook "$1" <<< "$2" | grep -qx '{}'
+}
+grok_state="$child_pending/$CALLEE_2.grok.state"
+export GROK_SCREEN=1
+grok_queued() {
+    local files=("$child_pending/$CALLEE_2."*.json)
+    [ -f "${files[0]}" ]
+}
+grok_pending() { jq -e --arg state "$1" '.state == $state' "$grok_state" >/dev/null; }
+
+: > "$PASTE_LOG"
+rm -f "$GROK_DRAIN_LOG"
+grok_async cmux-municate send grok-callee 'queued before hook startup' >/dev/null
+[ ! -s "$PASTE_LOG" ]
+grok_queued
+grok_hook SessionStart '{}'
+grok_pending idle
+cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+grep -q 'queued before hook startup' "$PASTE_LOG"
+! grok_queued || fail 'SessionStart backlog was not drained'
+
+grok_hook PreToolUse '{}'
+grok_pending busy
+grok_hook UserPromptSubmit '{"promptId":"p1"}'
+grok_hook UserPromptSubmit '{"promptId":"p2"}'
+grok_hook Notification '{"notificationType":"permission_prompt"}'
+grok_hook PreToolUse '{}'
+grok_hook Stop '{"reason":"shutdown","promptId":"p2"}'
+grok_hook StopCancelled '{"promptId":"p1"}'
+grok_hook StopFailure '{"promptId":"p1"}'
+grok_hook Stop '{"reason":"end_turn","promptId":"p1"}'
+grok_hook Notification '{"notificationType":"task_complete"}'
+cp "$grok_state" "$scratch/grok-before-child"
+for hook in SessionStart UserPromptSubmit PreToolUse Notification Stop StopCancelled StopFailure SessionEnd; do
+    grok_hook "$hook" '{"subagentType":"explore","reason":"end_turn","notificationType":"idle_prompt"}'
+    cmp "$grok_state" "$scratch/grok-before-child"
+done
+jq -e '.state == "blocked" and .promptId == "p2"' "$grok_state" >/dev/null
+
+# Manually registered panes have no Harness metadata; the Grok state selects the driver.
+jq 'del(.meta["grok-callee"])' "$BUS/sessions.json" > "$scratch/grok-registry"
+mv "$scratch/grok-registry" "$BUS/sessions.json"
+: > "$PASTE_LOG"
+grok_async cmux-municate send grok-callee 'queued while blocked' >/dev/null
+[ ! -s "$PASTE_LOG" ]
+grok_queued
+grok_hook Notification '{"notificationType":"idle_prompt"}'
+grok_pending idle
+GROK_DRAFT=1 cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+[ ! -s "$PASTE_LOG" ]
+grok_queued
+GROK_SCREEN_DRAFT=1 cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+[ ! -s "$PASTE_LOG" ]
+grok_queued
+GROK_SCREEN_BUSY=1 cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+[ ! -s "$PASTE_LOG" ]
+grok_queued
+cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+grep -q 'queued while blocked' "$PASTE_LOG"
+! grep -q 'paste.*--force' "$CMUX_LOG" || fail 'Grok delivery used forced paste'
+for hook in Stop StopCancelled StopFailure; do
+    grok_hook UserPromptSubmit '{"promptId":"current"}'
+    grok_hook "$hook" '{"promptId":"current","reason":"end_turn"}'
+    grok_pending idle
+done
+grok_hook UserPromptSubmit '{}'
+grok_async cmux-municate send grok-callee 'queued before exit' >/dev/null
+grok_hook SessionEnd '{}'
+grok_pending ended
+cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" ended
+[ ! -e "$grok_state" ]
+! grok_queued || fail 'SessionEnd left queued delivery'
+grep -q -- "--drain-grok $CHILD_WORKSPACE $CALLEE_2 retry" "$GROK_DRAIN_LOG"
+[ "$(grep -c -- "--drain-grok $CHILD_WORKSPACE $CALLEE_2 idle" "$GROK_DRAIN_LOG")" = 5 ]
+grep -q -- "--drain-grok $CHILD_WORKSPACE $CALLEE_2 ended" "$GROK_DRAIN_LOG"
+cmux-municate dismiss grok-callee >/dev/null
+
+update_config '.roles.grok.harnesses.grok.context_window = "500k" | .harness_info.grok.default_context_window = 256000'
+grok_async cmux-municate spawn --role grok --task 'start before context switch' grok-context >/dev/null
+jq -e --arg surface "$CALLEE_2" '.sessions["grok-context"] == $surface' "$BUS/sessions.json" >/dev/null
+jq -se 'any(.[]; .to == "grok-context" and .body == "start before context switch")' "$BUS/bus.jsonl" >/dev/null
+jq -e '.text == "/context-window 500k" and .event == null' "$child_pending/$CALLEE_2."*.json >/dev/null
+grok_hook SessionStart '{}'
+GROK_SCREEN_PLACEHOLDER=1 cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" idle
+jq -se 'any(.[]; .text == "/context-window 500k")' "$PASTE_LOG" >/dev/null
+grok_hook SessionEnd '{}'
+cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" ended
+cmux-municate dismiss grok-context >/dev/null
+update_config 'del(.roles.grok.harnesses.grok.context_window)'
+grok_async cmux-municate spawn --role grok --no-say grok-context >/dev/null
+jq -e '.text == "/context-window 256000"' "$child_pending/$CALLEE_2."*.json >/dev/null
+grok_hook SessionEnd '{}'
+cmux-municate deliver --drain-grok "$CHILD_WORKSPACE" "$CALLEE_2" ended
+cmux-municate dismiss grok-context >/dev/null
+update_config '.roles.grok.harnesses.grok.context_window = "500k\n"'
+expect_exit 2 cmux-municate spawn --role grok --no-say grok-context-invalid
+grep -q 'context_window contains control characters' "$scratch/error"
+echo 'ok - Grok context-window queues after registration, fallback, control validation and placeholder'
+unset GROK_SCREEN
+echo 'ok - Grok eight Hook transitions, stale/child events, pending retry and cleanup'
+
 seed_registry() {
     local directory="$1" size="$2" now
     now="$(date +%s)"
@@ -685,7 +850,17 @@ unset CMUX_MUNICATE_CONFIG_FILE
 cmp "$repo/examples/config.json" "$XDG_CONFIG_HOME/cmux-municate/config.json"
 [ ! -e "$XDG_CONFIG_HOME/cmux-municate/profiles.json" ] && [ ! -e "$XDG_CONFIG_HOME/cmux-municate/harnesses.json" ]
 printf '%s\n' '{"default_role":"custom"}' > "$XDG_CONFIG_HOME/cmux-municate/config.json"
+mkdir -p "$HOME/.grok/hooks"
+printf '%s\n' '{"hooks":{}}' > "$HOME/.grok/hooks/cmux-session.json"
 "$repo/install.sh" --all >/dev/null
+grok_hooks="$HOME/.grok/hooks/cmux-municate.json"
+jq -e '.hooks | keys == ["Notification","PreToolUse","SessionEnd","SessionStart","Stop","StopCancelled","StopFailure","UserPromptSubmit"]' "$grok_hooks" >/dev/null
+jq -e 'all(.hooks | to_entries[]; .value == [{hooks:[{type:"command",timeout:3,command:("cmux-municate deliver --grok-hook " + .key)}]}])' "$grok_hooks" >/dev/null
+cp "$grok_hooks" "$scratch/grok-installed"
+rm "$grok_hooks"
+"$repo/install.sh" --install-grok-hooks
+"$repo/install.sh" --install-grok-hooks
+cmp "$scratch/grok-installed" "$grok_hooks"
 for target in "$HOME/.claude" "$HOME/.gemini" "$HOME/.agents" "$XDG_CONFIG_HOME/opencode"; do
     [ -L "$target/skills/cmux-municate" ] || fail "missing Skill at $target"
 done
@@ -693,6 +868,8 @@ jq -e '.unrelated == {} and (."cmux-municate" | length == 6)' "$HOME/.gemini/con
 [ -L "$XDG_CONFIG_HOME/opencode/tui-plugins/cmux-municate-ui" ]
 "$repo/install.sh" --uninstall
 "$repo/install.sh" --uninstall
+[ ! -e "$grok_hooks" ]
+jq -e '. == {hooks:{}}' "$HOME/.grok/hooks/cmux-session.json" >/dev/null
 [ ! -L "$HOME/.local/bin/cmux-municate" ] && [ ! -L "$XDG_CONFIG_HOME/opencode/tui-plugins/cmux-municate-ui" ]
 jq -e '.default_role == "custom"' "$XDG_CONFIG_HOME/cmux-municate/config.json" >/dev/null
 jq -e 'keys == ["unrelated"]' "$HOME/.gemini/config/hooks.json" >/dev/null

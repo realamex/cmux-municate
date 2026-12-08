@@ -678,6 +678,7 @@ agent_config_builtin() {
   "harness_info": {
     "opencode": {"driver":"opencode","route":"api","launch":"opencode","spawn_cwd":"~"},
     "agy": {"driver":"agy","route":"cmux","launch":"agy","placement":"workspace","model_style":"flag","model_flag":"--model","effort_flag":"--effort","mode_flag":"--mode","initial_prompt_style":"flag:-i","ready_timeout":25},
+    "grok": {"driver":"grok","route":"cmux","launch":"grok","placement":"workspace","model_style":"flag","model_flag":"--model","effort_flag":"--reasoning-effort","mode_flag":"--permission-mode","initial_prompt_style":"positional","ready_timeout":25},
     "opencode-pane": {"driver":"generic","route":"cmux","launch":"opencode","placement":"tab","model_style":"opencode","initial_prompt_style":"paste"},
     "claude": {"driver":"generic","route":"cmux","launch":"claude","model_style":"flag","model_flag":"--model","default_model":"opus"},
     "codex": {"driver":"generic","route":"cmux","launch":"codex","model_style":"flag","model_flag":"--model","default_model":"gpt-5.4"}
@@ -859,12 +860,13 @@ agent_registry_update() (
 
 . "$AGENT_BIN_DIR/drivers/generic.sh"
 . "$AGENT_BIN_DIR/drivers/agy.sh"
+. "$AGENT_BIN_DIR/drivers/grok.sh"
 . "$AGENT_BIN_DIR/drivers/opencode.sh"
 . "$AGENT_BIN_DIR/lib/registry.sh"
 
 agent_driver_has_hook() {
     case "$1" in
-        generic|agy|opencode) declare -F "${1}_$2" >/dev/null;;
+        generic|agy|grok|opencode) declare -F "${1}_$2" >/dev/null;;
         *) return 1;;
     esac
 }
@@ -884,8 +886,10 @@ municate_deliver_session() {
     harness="$(jq -r --arg n "$name" '.meta[$n].harness // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
     if [ -n "$harness" ]; then
         driver="$(agent_harness_field "$harness" driver)"
-    elif [ -n "$workspace" ] && [ -f "$(municate_agy_pending_dir "$workspace")/$surface.state" ]; then
+    elif [ -n "$workspace" ] && [ -f "$(municate_pending_dir "$workspace")/$surface.state" ]; then
         driver=agy
+    elif [ -n "$workspace" ] && [ -f "$(municate_pending_dir "$workspace")/$surface.grok.state" ]; then
+        driver=grok
     fi
     if [ -n "$event" ]; then
         frame_bus="$(municate_frame_suffix)"

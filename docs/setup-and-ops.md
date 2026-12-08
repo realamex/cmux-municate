@@ -9,7 +9,8 @@
 | `./install.sh` | 安装 `~/.local/bin/cmux-municate` 软链 |
 | `./install.sh --install-skills` | 向已存在的 Claude、Gemini、OpenCode、`~/.agents` 目录挂载 Skill |
 | `./install.sh --install-opencode-ui` | 挂载 OpenCode TUI 插件；手工启用 Tab 模式并把插件放在 `cli.json` 的 `plugins` 末尾 |
-| `./install.sh --install-agy-hooks` | 安装 6 项生命周期 Hook，调用 `cmux-municate deliver --agy-hook` |
+| `./install.sh --install-agy-hooks` | 安装 6 项 `agy` 生命周期 Hook，调用 `cmux-municate deliver --agy-hook` |
+| `./install.sh --install-grok-hooks` | 安装 8 项 Grok Build 生命周期 Hook 至 `~/.grok/hooks/cmux-municate.json`，调用 `cmux-municate deliver --grok-hook` |
 | `./install.sh --init-config` | 从 `examples/` 复制缺失的配置 |
 | `./install.sh --all` | 按已安装的 Harness 执行适用步骤 |
 | `./install.sh --uninstall` | 移除本仓库的软链与 Hook 节，保留配置和状态数据 |
@@ -32,6 +33,8 @@ Claude Code 可在用户设置里合并：
 }
 ```
 
+Grok Build 运行 `./install.sh --install-grok-hooks` 安装忙时排队 Hook（与 cmux 自带 `cmux-session.json` 叠加生效，互不冲突）。建议在 `~/.grok/trusted_folders.toml` 中预先信任 `harness_info.grok.spawn_cwd`（例如固定 `~` 目录），避免首次拉起卡在目录信任弹窗；`launch` 可按需附带 `--no-memory --no-plan` 及 `--rules '...'` 以隔离跨会话记忆并固化检索角色纪律。如需默认扩大上下文窗口，可在 `roles.<role>.harnesses.grok` 配置 `context_window`（或 `harness_info.grok.default_context_window`，如 `"500k"`），`spawn` 保持位置参数直启并在注册后将 `/context-window <size>` 入队，待首个空闲窗口自动切换。
+
 ## 配置与排障
 
 `cmux-municate config` 显示文件路径及深度合并后的配置。默认文件为 `${XDG_CONFIG_HOME:-~/.config}/cmux-municate/config.json`，可用 `CMUX_MUNICATE_CONFIG_FILE` 覆盖。`./install.sh --init-config` 将 [示例](../examples/config.json) 复制到该路径，已有文件保持原样。
@@ -39,7 +42,7 @@ Claude Code 可在用户设置里合并：
 - `default_role` 用于未指定 `--role` 的调用；内置默认是 `exec`。每个 `roles.<role>` 可设 `default_harness` 和 `harnesses.<name>` 的模型、模式等参数。Harness 按 `--as`、角色默认、`opencode` 的顺序选择；未定义的角色会告警并跳过角色参数。
 - `harness_info.<name>` 定义 `launch`、路由、驱动和兜底参数。`launch` 可使用命令名、`~/` 开头的路径和固定启动参数；找不到最终选中的 Harness 时，命令会在创建会话前报错，并列出已安装的选项。
 - 模型按 `--model`、OpenCode API 工具栏预设、角色模型、Harness 默认、CLI 自身默认的顺序选择。`--model default` 或 `--model -` 直接使用 CLI 默认。对于 OpenCode，角色模型用 `models.plan`（或 `model`），Harness 默认用 `default_models.plan`（或 `default_model`）。`toolbar_preset` 缺省时按角色名查预设，字符串指定预设，`null` 跳过预设。未命中时使用静态模型；没有 `prompt-toolbar` 时，人工切换到 Build 由 OpenCode 的原生模型设置接管。
-- `agy` 静态角色模型不可用时会尝试 Harness 默认，再使用 CLI 默认；配置 `<base>#<effort>` 时优先匹配基础 ID，未命中则自动匹配 `agy models` 中的 `<base>-<effort>` 并省略重复 `--effort`。`--mode` 优先于角色 `mode` 和 Harness 的 `default_mode`；`default` 或 `-` 使用 CLI 自身模式。
+- `agy` 与 `grok` 静态角色模型不可用时会尝试 Harness 默认，再使用 CLI 默认；`agy` 配置 `<base>#<effort>` 时优先匹配基础 ID，未命中则自动匹配 `agy models` 中的 `<base>-<effort>` 并省略重复 `--effort`；`grok` 解析 `grok models` 输出中 `  - <id>` / `  * <id> (default)` 列表行校验模型 ID（命令失败时降级回 CLI 默认），并配合 `effort_flag`（`--reasoning-effort`）传递角色 `effort`。`--mode` 优先于角色 `mode` 和 Harness 的 `default_mode`；`default` 或 `-` 使用 CLI 自身模式。
 
 配置文件存在但 JSON 语法无效时命令直接报错退出；修改后可用 `cmux-municate config` 核对最终生效值。
 

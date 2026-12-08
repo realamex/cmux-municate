@@ -164,7 +164,7 @@ driver="$(agent_harness_field "$harness" driver)"
 driver="${driver:-generic}"
 route="${route:-$configured_route}"
 case "$route:$configured_route:$driver" in
-    api:api:opencode|cmux:cmux:generic|cmux:cmux:agy) ;;
+    api:api:opencode|cmux:cmux:generic|cmux:cmux:agy|cmux:cmux:grok) ;;
     *) echo "cmux-municate spawn: route '$route' conflicts with '$harness' ($configured_route/$driver); choose a matching Harness (opencode-pane for cmux, opencode for api)" >&2; exit 2;;
 esac
 ready_timeout="${ready_timeout:-$(agent_harness_field "$harness" ready_timeout)}"
