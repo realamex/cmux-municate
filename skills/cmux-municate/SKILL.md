@@ -1,6 +1,6 @@
 ---
 name: cmux-municate
-description: '收到 [cmux-municate <type> · <from> · <id>] 或 <context key="cmux-municate"> 时使用。适用于派生子会话、跨会话问答、投递简报和邀请只读复审。'
+description: '派发、派出、派遣、拉起、新开会话、跨会话问答、发送消息、邀请只读复审，或收到 [cmux-municate <type> · <from> · <id>] / <context key="cmux-municate"> 时使用。派发独立会话默认走本 Skill，不绕过直接调本地会话管理接口或底层命令。'
 ---
 
 # cmux-municate 协作
