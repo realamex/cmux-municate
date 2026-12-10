@@ -103,7 +103,7 @@ if [ "$redeliver" -eq 0 ] && [ -n "$existing" ]; then
 fi
 delivery_failed=0
 if [ "$to" != user ]; then
-  if [ -z "$target_address" ] || ! municate_deliver_session "$target_address" "new answer id=$id from=$from" "$event"; then
+  if [ -z "$target_address" ] || ! municate_deliver_session "$target_address" "new answer id=$id from=$from" "$event" "$to"; then
     delivery_failed=1
     municate_forward_options
     printf 'cmux-municate answer: event %s was saved but not delivered; retry with:' "$id" >&2

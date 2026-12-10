@@ -183,7 +183,7 @@ while IFS= read -r recipient; do
         revival=0
         municate_revive "$recipient" || revival=$?
         case "$revival" in
-            0) reachable="${reachable:+$reachable$'\n'}$recipient"; continue;;
+            0) target_address=$(jq -r --arg n "$recipient" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE");;
             2) echo "$AGENT_CMD: could not verify archived session '$recipient'" >&2; exit 1;;
             3) exit 1;;
         esac
@@ -213,7 +213,15 @@ while IFS= read -r recipient; do
             [ "$to" = all ] && continue
             exit 1
         fi
-    elif [ "$checked_cmux" -eq 0 ]; then
+    else
+        verified="$(municate_cmux_target "$recipient")" || exit 1
+        if [[ "$verified" == *$'\t'* ]]; then
+            reachable="${reachable:+$reachable$'\n'}$recipient"
+            continue
+        fi
+        target_address="$verified"
+    fi
+    if ! municate_is_opencode_target "$target_address" && [ "$checked_cmux" -eq 0 ]; then
         if [ "$to" = all ]; then live=$(municate_live_surfaces confirmed) || live=""; else live=$(municate_live_surfaces); fi
         checked_cmux=1
     fi
@@ -281,7 +289,7 @@ while IFS= read -r recipient; do
             context_target="${CMUX_MUNICATE_TRUST_CONTEXT_DIR:-}"
         fi
         if ! CMUX_MUNICATE_TRUST_CONTEXT_DIR="$context_target" \
-            municate_deliver_session "$target_address" "new $type id=$id from=$from" "$event"; then
+            municate_deliver_session "$target_address" "new $type id=$id from=$from" "$event" "$recipient"; then
             delivery_failed=1
             echo "$id"
             continue

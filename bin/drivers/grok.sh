@@ -1,5 +1,5 @@
 grok_try_paste() {
-    local surface="$1" text="$2" state_file="$3" screen
+    local surface="$1" text="$2" state_file="$3" workspace="${5:-}" sid="${6:-}" screen
     jq -e '.state == "idle"' "$state_file" >/dev/null 2>&1 || return 1
     screen="$(cmux read-screen --surface "$surface" --lines 12 2>/dev/null)" || return 1
     # cmux may report Grok's input state as unknown even when it contains a draft.
@@ -19,13 +19,14 @@ grok_try_paste() {
     ' <<< "$screen" || return 1
     # A prompt or permission hook may have fired while the screen was read.
     jq -e '.state == "idle"' "$state_file" >/dev/null 2>&1 || return 1
+    [ -z "$sid" ] || [ "$(municate_pane_session_id grok "$workspace" "$surface")" = "$sid" ] || return 5
     municate_cmux_try_paste "$surface" "$text"
 }
 
 grok_deliver() {
     local surface="$1" text="$2" event="$3" workspace="$4"
     municate_hook_enqueue grok "$workspace" "$surface" "$text" "$event" \
-        "$(municate_pending_dir "$workspace")/$surface.grok.state"
+        "$(municate_pending_dir "$workspace")/$surface.grok.state" "${5:-}"
 }
 
 municate_grok_drain() {
@@ -34,7 +35,7 @@ municate_grok_drain() {
 
 municate_grok_hook() (
     local hook="$1" payload="$2" workspace="${CMUX_WORKSPACE_ID:-}" surface="${CMUX_SURFACE_ID:-}"
-    local dir state_file tmp fields kind prompt_id state current current_prompt drain=""
+    local dir state_file tmp fields kind prompt_id state current current_prompt sid current_sid drain=""
     # Read only passive routing fields. Invalid payloads and child sessions have no effect.
     fields="$(jq -ce 'objects | select((.subagentType // "") == "")' <<< "$payload")" || return 0
     [[ "$workspace" =~ ^[[:xdigit:]-]+$ && "$surface" =~ ^[[:xdigit:]-]+$ ]] || return 0
@@ -69,6 +70,16 @@ municate_grok_hook() (
     prompt_id="$(jq -r '.promptId // empty | strings' <<< "$fields")"
     current="$(jq -c 'objects' "$state_file" 2>/dev/null)" || current='{}'
     current_prompt="$(jq -r '.promptId // empty' <<< "$current")"
+    sid="$(jq -r '.sessionId // .session_id // empty | strings' <<< "$fields")"
+    current_sid="$(jq -r '.session_id // empty' <<< "$current")"
+    if [ "$hook" != SessionStart ]; then
+        if jq -e '.state == "ended"' <<< "$current" >/dev/null; then return 0; fi
+        case "$hook" in
+            SessionEnd|Stop|StopCancelled|StopFailure)
+                if [ -n "$sid" ] && [ -n "$current_sid" ] && [ "$sid" != "$current_sid" ]; then return 0; fi;;
+        esac
+        sid="${sid:-$current_sid}"
+    fi
     case "$hook" in
         SessionStart) prompt_id="";;
         UserPromptSubmit|PreToolUse)
@@ -85,9 +96,12 @@ municate_grok_hook() (
     esac
     tmp="$(mktemp "$dir/.grok-state.XXXXXX")" || return 1
     trap 'rm -f "$tmp"; agent_operation_unlock' EXIT
-    jq -nc --arg state "$state" --arg id "$prompt_id" '{state:$state,promptId:$id}' > "$tmp" &&
+    jq -nc --arg state "$state" --arg id "$prompt_id" --arg sid "$sid" '{state:$state,promptId:$id,session_id:$sid}' > "$tmp" &&
         mv -f "$tmp" "$state_file" || return 1
     agent_operation_unlock
+    if [ "$state" != ended ]; then
+        municate_bind_pane_hook grok "$workspace" "$surface" "$sid" "$state_file" || true
+    fi
 
     if [ -n "$drain" ] && [ "${CMUX_MUNICATE_NO_ASYNC_NOTIFY:-0}" != 1 ]; then
         nohup "$CMUX_MUNICATE_BIN" deliver --drain-grok "$workspace" "$surface" "$drain" </dev/null >/dev/null 2>&1 &

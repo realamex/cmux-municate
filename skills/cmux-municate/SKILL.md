@@ -39,6 +39,7 @@ description: '派发、派出、派遣、拉起、新开会话、跨会话问答
 ## 异常与低频兼容
 
 - 超过跳数上限用 `cmux-municate send user block --ref <id>`。
+- 投递报目标不可达、会话已切换、多窗格歧义或源会话身份不匹配时，直接视为阻塞停下并向人汇报，不要在发送方做进程/日志考古或回退 `cmux send`；带 Hook 的 `cmux` 目标（如 `agy`、`grok`）在原会话重新打开后，下次投递会自动按 `session_id` 原地重绑，无 Hook 窗格由对端执行 `cmux-municate init <name>` 原地覆盖 `stale` 登记。
 - 默认使用外置总线，不在业务仓库生成文件；手工登记 OpenCode 用 `cmux-municate init --opencode <name>`，不以共享窗格判断会话身份。
 
 ## 冷启动模板

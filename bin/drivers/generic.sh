@@ -1,13 +1,9 @@
 # Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
 municate_live_surfaces() {
     local output
-    if output="$(municate_cmux_tree 2>/dev/null)"; then
-        if jq -r 'if (.windows | all(.[]; (.workspaces | type == "array") and
-            all(.workspaces[]; (.panes | type == "array") and all(.panes[]; (.surfaces | type == "array"))))) then
-            .windows[].workspaces[].panes[].surfaces[] | select(.type == "terminal") | .id, .ref | strings
-            else error("incomplete cmux inventory") end' <<< "$output"; then
-            return 0
-        fi
+    if output="$(municate_terminal_inventory 2>/dev/null)"; then
+        awk -F '\t' 'NF >= 2 { print $2; if ($3 != "") print $3 }' <<< "$output"
+        return
     fi
     # The compatibility fallback is scoped to the caller's workspace.
     [ "${1:-}" != confirmed ] || return 2
@@ -43,8 +39,13 @@ municate_cmux_try_paste() {
 }
 
 generic_deliver() {
-    local surface="$1" text="$2" event="${3:-}" mode="${4:-doorbell}" workspace attempt status
+    local surface="$1" text="$2" event="${3:-}" mode="${4:-doorbell}" workspace attempt status sid
     for attempt in 1 2 3; do
+        sid="$(municate_event_session_id "$CMUX_MUNICATE_DIR" "$event")" || return 1
+        if [ -n "$sid" ]; then
+            echo "$AGENT_CMD: recipient now has a session binding; generic delivery blocked" >&2
+            return 1
+        fi
         status=0
         municate_cmux_try_paste "$surface" "$text" || status=$?
         case "$status" in
@@ -110,7 +111,7 @@ municate_cmux_pending_badge() (
 )
 
 municate_cmux_retry_doorbell() {
-    local workspace="$1" surface="$2" text="$3" bus="${5:-}" sender marker deadline status
+    local workspace="$1" surface="$2" text="$3" event="${4:-}" bus="${5:-}" sender marker deadline status sid
     [[ "$workspace" =~ ^[a-fA-F0-9-]+$ ]] || return 2
     sender=cmux-municate
     if [[ "$text" =~ ^\[cmux-municate\ [a-z]+\ ·\ ([a-zA-Z0-9_-]+)\ ·\  ]]; then
@@ -125,6 +126,8 @@ municate_cmux_retry_doorbell() {
     while [ "$SECONDS" -lt "$deadline" ]; do
         sleep 1
         [ "$SECONDS" -le "$deadline" ] || break
+        sid="$(municate_event_session_id "$bus" "$event")" || return 1
+        [ -z "$sid" ] || return 1
         status=0
         municate_cmux_try_paste "$surface" "$text" || status=$?
         case "$status" in

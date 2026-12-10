@@ -371,12 +371,53 @@ municate_append_event() (
 )
 
 municate_current_session() {
-    local surface="${CMUX_SURFACE_ID:-}"
+    local surface="${CMUX_SURFACE_ID:-}" workspace="${CMUX_WORKSPACE_ID:-}" ref="" location entries name sid driver harness
+    local first="" matched="" bound=0
     [ -f "$CMUX_MUNICATE_SESSIONS_FILE" ] || return 0
-    jq -r --arg oc "${OPENCODE_SESSION_ID:-}" --arg surface "$surface" '
-        .sessions | to_entries | (first(.[] | select($oc != "" and .value == ("opencode:" + $oc))) //
-            first(.[] | select($surface != "" and .value == $surface))) | .key
-    ' "$CMUX_MUNICATE_SESSIONS_FILE"
+    if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+        name="$(municate_name_by_address "opencode:$OPENCODE_SESSION_ID")" || return 1
+        if [ -n "$name" ]; then printf '%s\n' "$name"; return; fi
+    fi
+    [ -n "$surface" ] || return 0
+    if [[ "$surface" == surface:* ]]; then
+        ref="$surface"
+        if location="$(municate_cmux_terminal "$surface" 2>/dev/null)"; then
+            surface="$(jq -r '.id' <<< "$location")" || return 1
+            workspace="$(jq -r '.workspace_id' <<< "$location")" || return 1
+        fi
+    fi
+    # Older registrations can store a surface reference rather than its UUID.
+    if [ -z "$ref" ] && jq -e '. as $r | any(.sessions | to_entries[];
+        (.value | startswith("surface:")) and (($r.meta[.key].session_id // "") != ""))' "$CMUX_MUNICATE_SESSIONS_FILE" >/dev/null &&
+        location="$(municate_cmux_terminal "$surface" 2>/dev/null)"; then
+        ref="$(jq -r '.ref // empty' <<< "$location")" || return 1
+    fi
+    entries="$(jq -c --arg s "$surface" --arg ref "$ref" '. as $r | .sessions | to_entries[] |
+        select(.value == $s or ($ref != "" and .value == $ref)) | {name:.key,meta:$r.meta[.key]}' "$CMUX_MUNICATE_SESSIONS_FILE")" || return 1
+    while IFS= read -r location; do
+        [ -n "$location" ] || continue
+        name="$(jq -r '.name' <<< "$location")" || return 1
+        first="${first:-$name}"
+        sid="$(jq -r '.meta.session_id // empty' <<< "$location")" || return 1
+        [ -n "$sid" ] || continue
+        bound=1
+        driver="$(jq -r '.meta.session_driver // empty' <<< "$location")" || return 1
+        if [ -z "$driver" ]; then
+            harness="$(jq -r '.meta.harness // empty' <<< "$location")" || return 1
+            driver="$(municate_pane_driver "$harness" "$workspace" "$surface")" || return 1
+        fi
+        [ "$(municate_pane_session_id "$driver" "$workspace" "$surface")" = "$sid" ] || continue
+        if [ -n "$matched" ]; then
+            echo "$AGENT_CMD: source pane matches multiple registered sessions; blocked" >&2
+            return 1
+        fi
+        matched="$name"
+    done <<< "$entries"
+    if [ "$bound" -eq 1 ] && [ -z "$matched" ]; then
+        echo "$AGENT_CMD: source session identity does not match its registration; blocked" >&2
+        return 1
+    fi
+    printf '%s\n' "${matched:-$first}"
 }
 
 municate_context_lock_path() {
@@ -419,7 +460,7 @@ municate_finish_registration() {
 # Keep registry locks and traps local to these operations (spawn can hold its own lock).
 municate_ensure_caller() (
 
-    local name address title tmp before after context_lock="" wrote=0
+    local name address title tmp before after binding='{}' context_lock="" wrote=0
     name="$(municate_current_session)" || exit 1
     if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
         address="opencode:$OPENCODE_SESSION_ID"
@@ -459,14 +500,21 @@ municate_ensure_caller() (
     agent_operation_lock "$CMUX_MUNICATE_DIR/registry.lock" || exit 1
 
     municate_initialize_registry || exit 1
-    name="$(municate_name_by_address "$address")" || exit 1
+    if [ -n "$context_lock" ]; then
+        name="$(municate_name_by_address "$address")" || exit 1
+    else
+        name="$(municate_current_session)" || exit 1
+    fi
     if [ -z "$name" ]; then
         name="$(municate_registration_name "$address" "$title")" || exit 1
         before="$(jq -c --arg n "$name" '[.sessions[$n], .meta[$n]]' "$CMUX_MUNICATE_SESSIONS_FILE")" || exit 1
         tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")" || exit 1
-        if ! jq --arg n "$name" --arg a "$address" --argjson now "$(date +%s)" '
+        if [ -z "$context_lock" ]; then
+            binding="$(municate_initial_pane_binding "" "${CMUX_WORKSPACE_ID:-}" "$address")" || exit 1
+        fi
+        if ! jq --arg n "$name" --arg a "$address" --argjson now "$(date +%s)" --argjson binding "$binding" '
             .sessions[$n] = $a |
-             .meta[$n] = ({registered_at:$now} + (if $a | startswith("opencode:") then {harness:"opencode",route:"api",self:true} else {} end))
+             .meta[$n] = ({registered_at:$now} + (if $a | startswith("opencode:") then {harness:"opencode",route:"api",self:true} else $binding end))
         ' "$CMUX_MUNICATE_SESSIONS_FILE" > "$tmp" ||
             ! after="$(jq -c --arg n "$name" '[.sessions[$n], .meta[$n]]' "$tmp")" ||
             ! mv "$tmp" "$CMUX_MUNICATE_SESSIONS_FILE"; then
@@ -537,7 +585,7 @@ municate_cmux_terminal() {
     municate_cmux_tree | jq -ce --arg address "$1" '
         first(.windows[].workspaces[] as $workspace | $workspace.panes[] as $pane | $pane.surfaces[] |
             select(.type == "terminal" and ((.id | ascii_downcase) == ($address | ascii_downcase) or .ref == $address)) |
-            . + {workspace_title: (if $pane.dock_scope == null then $workspace.title else null end)}) // empty
+            . + {workspace_id:$workspace.id, workspace_title: (if $pane.dock_scope == null then $workspace.title else null end)}) // empty
     '
 }
 
@@ -596,7 +644,7 @@ municate_parse_target() {
 
 municate_register_target() (
     local address="$1" alias="${2:-}" meta="${3:-null}"
-    local alternate="" name surface title="" tmp before after wrote=0 previous="" saved=null
+    local alternate="" name surface title="" tmp before after wrote=0 previous="" saved=null binding harness
     AGENT_OPERATION_LOCKS=() AGENT_OPERATION_OWNER=""
     if municate_is_opencode_target "$address"; then
         agent_operation_lock "$(municate_context_lock_path "$address")" || exit 1
@@ -614,7 +662,15 @@ municate_register_target() (
     fi
     agent_operation_lock "$CMUX_MUNICATE_DIR/registry.lock" || exit 1
 
-    name="$(municate_name_by_address "$address" "$alternate")" || exit 1
+    if [ -n "$alias" ] || municate_is_opencode_target "$address"; then
+        name="$(municate_name_by_address "$address" "$alternate")" || exit 1
+    else
+        name="$(OPENCODE_SESSION_ID= CMUX_SURFACE_ID="$address" CMUX_WORKSPACE_ID="$(jq -r '.workspace_id' <<< "$surface")" \
+            municate_current_session)" || exit 1
+        if [ -z "$name" ] && [ -n "$alternate" ]; then
+            name="$(municate_name_by_address "$address" "$alternate")" || exit 1
+        fi
+    fi
     if [ -n "$name" ] && [ -n "$alias" ] && [ "$alias" != "$name" ] &&
         [ "${CMUX_MUNICATE_REGISTER_SELF:-0}" -eq 1 ]; then
         previous="$name"
@@ -633,6 +689,11 @@ municate_register_target() (
         if [ "$name" = "$previous" ]; then printf '%s\n' "$name"; exit 0; fi
         if municate_is_opencode_target "$address"; then
             before="$(jq -c --arg n "$name" '[.sessions[$n], .meta[$n]]' "$CMUX_MUNICATE_SESSIONS_FILE")" || exit 1
+        fi
+        if ! municate_is_opencode_target "$address"; then
+            harness="$(jq -r '.harness // empty' <<< "$meta")" || exit 1
+            binding="$(municate_initial_pane_binding "$harness" "$(jq -r '.workspace_id' <<< "$surface")" "$address")" || exit 1
+            meta="$(jq -nc --argjson binding "$binding" --argjson meta "$meta" '$binding + ($meta // {})')" || exit 1
         fi
         tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")" || exit 1
         if ! jq --arg n "$name" --arg a "$address" --arg previous "$previous" --argjson meta "$meta" --argjson now "$(date +%s)" '
@@ -872,17 +933,31 @@ agent_driver_has_hook() {
 }
 
 municate_deliver_session() {
-    local address="$1" text="$2" event="${3:-}" location workspace surface name harness driver="" frame_bus=""
+    local address="$1" text="$2" event="${3:-}" name="${4:-}" location workspace surface harness driver="" frame_bus="" target sid
+    if [ -n "$name" ] && ! municate_is_opencode_target "$address"; then
+        target="$(municate_cmux_target "$name")" || return 1
+        if [[ "$target" == *$'\t'* ]]; then
+            IFS=$'\t' read -r workspace surface driver sid <<< "$target"
+            text="$(municate_cmux_doorbell "$event" "$(municate_frame_suffix)")" || return 1
+            "${driver}_deliver" "$surface" "$text" "$event" "$workspace" "$sid"
+            return
+        fi
+        address="$target"
+    fi
     if municate_is_opencode_target "$address"; then
         opencode_deliver "$address" "$text" "$event"
         return
     fi
     location="$(municate_cmux_tree 2>/dev/null | jq -r --arg a "$address" '
         first(.windows[].workspaces[] | .id as $w | .panes[].surfaces[] |
-            select(.id == $a or .ref == $a) | [$w,.id] | @tsv) // empty')" || location=""
+            select(.type == "terminal" and (.id == $a or .ref == $a)) | [$w,.id] | @tsv) // empty')" || location=""
+    if [ -n "$name" ] && [ -z "$location" ]; then
+        echo "$AGENT_CMD: recipient '$name' is not reachable" >&2
+        return 1
+    fi
     IFS=$'\t' read -r workspace surface <<< "$location"
     surface="${surface:-$address}"
-    name="$(municate_name_by_address "$address" "$surface")"
+    if [ -z "$name" ]; then name="$(municate_name_by_address "$address" "$surface")"; fi
     harness="$(jq -r --arg n "$name" '.meta[$n].harness // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
     if [ -n "$harness" ]; then
         driver="$(agent_harness_field "$harness" driver)"

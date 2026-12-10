@@ -80,10 +80,11 @@ pending/<workspace>/     # agy 工作区状态与待投递门铃；侧边栏按�
 }
 ```
 
-- **身份识别**：优先匹配 `opencode:${OPENCODE_SESSION_ID}`，未命中再回退 `${CMUX_SURFACE_ID}`。
+- **身份识别**：优先匹配 `opencode:${OPENCODE_SESSION_ID}`，未命中再回退 `${CMUX_SURFACE_ID}`。对 `route: "cmux"` 会话，若当前窗格命中了已绑定 `.meta.<name>.session_id` 的登记，按当前窗格同驱动 `.state` 中的 `session_id` 精确匹配唯一短名；无匹配绑定而存在失配绑定、或同窗格存在多个精确匹配短名时，均视为源会话身份偏移/歧义并按阻塞错误退出 `1`（不在无登记新窗格主动反查重绑）。
 - **全格式寻址**：`cmux-municate send` / `cmux-municate ask` 支持注册短名、`ses_...`、`opencode:ses_...`、`surface:N`、UUID、`cmux://workspace/<stableId>`、`cmux://surface/<stableSurfaceId>`（未入表目标自动代注册）。
 - **无锁 RPC 登记**：OpenCode 目标在 `registry.lock` 内仅完成本地 `sessions.json` 原子写入并立即释锁；锁外按会话 ID 加轻量 `*.context.lock` 写 `<context key="cmux-municate">`，失败时短暂加锁精确比对回滚 `.sessions[$n]` 与 `.meta[$n]`。
-- **同名碰撞与冷表复活**：`spawn`/`init` 遇 `sessions.json` 已有同名 key（且非 `init` 对自身地址幂等注册）时免远程判活直接追加 4 位时间短 hash；兜底清理淘汰的条目迁入同通道 `archived.json`（上限 5000 条 FIFO，记录 `{address, meta, archived_at}`），按旧短名访问时自动判活并移回 `sessions.json`。
+- **同名碰撞、原地重绑与冷表复活**：`spawn` 遇 `sessions.json` 已有同名 key 时免远程判活直接追加 4 位时间短 hash；`route: "cmux"` 的 `init` 遇同名但地址不同时，仅在旧地址经完整终端清单（或 `opencode:` API）确认失效（`stale`）时原地覆盖并保留原名，旧窗格仍存活或探活未知时继续追加 4 位短 hash（`--opencode` 保持原样）；同窗格 `init` 清理别名时保留 `session_id` 不同的独立绑定。兜底清理淘汰的条目迁入同通道 `archived.json`（上限 5000 条 FIFO，记录 `{address, meta, archived_at}`），按旧短名访问时自动判活并移回 `sessions.json`；已绑定 `session_id` 的冷表条目适用同一唯一命中重绑规则，0 命中或多命中时退出 `1` 并保留冷表条目供后续恢复。
+- **`route: "cmux"` 投递期三点校验与按需重绑**：具备生命周期 Hook 的 `cmux` 驱动（首期为 `agy` 与 `grok`）将底层逻辑会话 ID 写入窗格状态文件（`pending/<workspace>/<surface>.state` 或 `<surface>.grok.state` 的 `session_id`，`agy` 兼容读 `conversation`），并在初次登记（`spawn` / `init` / 懒登记，读取未 `ended` 的同驱动 `.state`）及 Hook 首次观测到非空值时补齐 `.meta.<name>.session_id`（无显式 `harness` 时同步记录 `meta.session_driver` 以锁定同驱动反查；此后只读不覆写，Hook 不改写 `.sessions` 地址）。`send` / `ask` / `answer` 投递给已绑定 `session_id` 的目标时，核验「源会话 + `cmux` 窗格 + 目标会话」三点一致：原窗格存活且 `.state` 匹配则直接投递；若原窗格已销毁、进程已退出（`.state` 缺失或 `ended`）或已切换为其他会话，则扫描完整存活终端清单中同驱动的 `.state` 按 `session_id` 精确反查——仅恰好命中 1 个存活窗格时原地重绑 `.sessions[$name]`（保留该窗格上已有的其他独立登记）并完成投递，命中 0 个或多个（歧义）时均按阻塞错误退出 `1`；异步待投递队列在实际粘贴前同样复核 `session_id`，不匹配时停发且不迁移队列。未绑定 `session_id` 的通用 `cmux` Harness 保持窗格存活校验并以 `init` 原地覆盖 `stale` 兜底。
 
 ---
 

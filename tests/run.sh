@@ -28,6 +28,7 @@ cat > "$scratch/bin/cmux" <<'CMUX'
 printf '%s\n' "$*" >> "$CMUX_LOG"
 case "$1" in
     rpc)
+        if [ -n "${CMUX_FIXTURE_TREE:-}" ]; then cat "$CMUX_FIXTURE_TREE"; exit; fi
         child=""; [ ! -s "$WORKSPACE_LOG" ] || child="$CHILD_WORKSPACE"
         jq -nc --arg ws "${CMUX_FIXTURE_WORKSPACE:-$CMUX_WORKSPACE_ID}" --arg child "$child" \
             --arg window "$SOURCE_WINDOW" --arg child_window "${CMUX_FIXTURE_CHILD_WINDOW:-$SOURCE_WINDOW}" \
@@ -400,14 +401,15 @@ launch="$(awk 'previous == "--command" { print; exit } { previous=$0 }' "$WORKSP
 CMUX_MUNICATE_STATE_DIR="$BUS" bash -c "$launch"
 grep -q 'agy direct prompt' "$INITIAL_PROMPT_LOG"
 if jq -se --arg id "$agy_id" 'any(.[]; .text | contains($id))' "$PASTE_LOG" >/dev/null; then fail 'duplicated direct task via paste'; fi
-CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook SessionStart <<<'{"conversationId":"fixture"}' | grep -qx '{}'
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate --channel hook-fixture deliver --agy-hook SessionStart <<<'{"conversationId":"fixture"}' | grep -qx '{}'
 pending="$XDG_STATE_HOME/cmux-municate/pending/$CMUX_WORKSPACE_ID"
 jq -e '.state == "idle"' "$pending/$CALLEE_2.state" >/dev/null
-CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook Notification <<<'{"conversationId":"fixture"}' >/dev/null
-CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook PreInvocation <<<'{"conversationId":"fixture"}' >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate --channel hook-fixture deliver --agy-hook Notification <<<'{"conversationId":"fixture"}' >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate --channel hook-fixture deliver --agy-hook PreInvocation <<<'{"conversationId":"fixture"}' >/dev/null
 jq -e '.state == "blocked"' "$pending/$CALLEE_2.state" >/dev/null
-CMUX_SURFACE_ID="$CALLEE_2" cmux-municate deliver --agy-hook Stop <<<'{"fullyIdle":true}' >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate --channel hook-fixture deliver --agy-hook Stop <<<'{"fullyIdle":true}' >/dev/null
 jq -e '.state == "idle"' "$pending/$CALLEE_2.state" >/dev/null
+CMUX_SURFACE_ID="$CALLEE_2" cmux-municate --channel hook-fixture deliver --agy-hook SessionEnd <<<'{}' >/dev/null
 cmux-municate deliver --drain-agy "$CMUX_WORKSPACE_ID" "$CALLEE_2" ended
 [ ! -f "$pending/$CALLEE_2.state" ]
 echo 'ok - agy model fallback, direct prompt, Hook and drain'
@@ -416,7 +418,7 @@ echo 'ok - agy model fallback, direct prompt, Hook and drain'
 # declared generic driver takes precedence over a leftover agy state file.
 child_pending="$XDG_STATE_HOME/cmux-municate/pending/$CHILD_WORKSPACE"
 expect_exit 1 env AGY_DIALOG=1 cmux-municate send agy-callee send 'protected metadata route'
-CMUX_WORKSPACE_ID="$CMUX_WORKSPACE_ID" CMUX_SURFACE_ID="$CALLEE" cmux-municate deliver --agy-hook SessionStart <<<'{"conversationId":"manual"}' >/dev/null
+CMUX_WORKSPACE_ID="$CMUX_WORKSPACE_ID" CMUX_SURFACE_ID="$CALLEE" cmux-municate --channel hook-fixture deliver --agy-hook SessionStart <<<'{"conversationId":"manual"}' >/dev/null
 expect_exit 1 env AGY_DIALOG=1 cmux-municate send callee send 'protected inferred route'
 CMUX_SURFACE_ID="$CALLEE" cmux-municate init --as custom callee >/dev/null
 AGY_DIALOG=1 cmux-municate send callee send 'generic metadata overrides state' >/dev/null
@@ -748,6 +750,143 @@ grep -q 'context_window contains control characters' "$scratch/error"
 echo 'ok - Grok context-window queues after registration, fallback, control validation and placeholder'
 unset GROK_SCREEN
 echo 'ok - Grok eight Hook transitions, stale/child events, pending retry and cleanup'
+
+(
+    identity_bus="$scratch/identity-bus"
+    export CMUX_MUNICATE_STATE_DIR="$identity_bus"
+    export CMUX_FIXTURE_TREE="$scratch/identity-tree" PASTE_LOG="$scratch/identity-paste"
+    old=55555555-5555-5555-5555-555555555555
+    moved=66666666-6666-6666-6666-666666666666
+    other=77777777-7777-7777-7777-777777777777
+    replacement=88888888-8888-8888-8888-888888888888
+    tree() {
+        jq -n --arg a "$CMUX_SURFACE_ID" --arg old "$1" --arg moved "$moved" --arg other "$other" \
+            --arg new "$replacement" --arg ws "$CMUX_WORKSPACE_ID" --arg child "$CHILD_WORKSPACE" '
+            def workspace($id; $ids): {id:$id,panes:[{surfaces:[$ids[] | select(length > 0) | {id:.,type:"terminal"}]}]};
+            {windows:[{workspaces:[workspace($ws; [$a,$old,$new])]}, {workspaces:[workspace($child; [$moved,$other])]}]}' > "$CMUX_FIXTURE_TREE"
+    }
+    in_pane() { local workspace="$1" surface="$2"; shift 2; CMUX_WORKSPACE_ID="$workspace" CMUX_SURFACE_ID="$surface" "$@"; }
+    identity_hook() {
+        local workspace="$1" surface="$2" driver="$3" hook="$4" payload="$5"
+        in_pane "$workspace" "$surface" cmux-municate deliver "--$driver-hook" "$hook" <<< "$payload" | grep -qx '{}'
+    }
+    check_binding() {
+        jq -e --arg n "$1" --arg a "$2" --arg sid "$3" '.sessions[$n] == $a and .meta[$n].session_id == $sid' "$identity_bus/sessions.json" >/dev/null
+    }
+    check_paste() {
+        jq -se --arg id "$1" --arg a "$2" '[.[] | select(.text | split("\n")[0] | contains(" · " + $id + " ")) | .address] == [$a]' "$PASTE_LOG" >/dev/null
+    }
+    blocked_send() {
+        cp "$identity_bus/bus.jsonl" "$scratch/identity-before-events"
+        cp "$PASTE_LOG" "$scratch/identity-before-paste"
+        expect_exit 1 "$@"
+        cmp "$identity_bus/bus.jsonl" "$scratch/identity-before-events"
+        cmp "$PASTE_LOG" "$scratch/identity-before-paste"
+    }
+    tree "$old"
+    cmux-municate init sender >/dev/null
+    in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --as agy agy-bound >/dev/null
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-original"}'
+    check_binding agy-bound "$old" agy-original
+    jq -e '.session_id == "agy-original"' "$pending/$old.state" >/dev/null
+    in_pane "$CHILD_WORKSPACE" "$moved" cmux-municate init --as agy borrowed >/dev/null
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionStart '{"conversation":"other-registered"}'
+    check_binding borrowed "$moved" other-registered
+    initial_delivery="$(cmux-municate send agy-bound 'before moving')"
+    check_paste "$initial_delivery" "$old"
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"switched"}'
+    check_binding agy-bound "$old" agy-original
+    identity_hook "$CHILD_WORKSPACE" "$other" grok SessionStart '{"sessionId":"agy-original"}'
+    blocked_send cmux-municate send agy-bound 'zero matches after switch'
+    grep -q '0 matching live panes' "$scratch/error"
+    blocked_send env CMUX_SURFACE_ID="$old" cmux-municate send sender 'cannot impersonate'
+    grep -q 'source session identity' "$scratch/error"
+    identity_hook "$CHILD_WORKSPACE" "$other" agy SessionStart '{"conversationId":"agy-original"}'
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionStart '{"conversationId":"agy-original"}'
+    blocked_send cmux-municate ask agy-bound 'ambiguous live panes'
+    grep -q '2 matching live panes' "$scratch/error"
+    identity_hook "$CHILD_WORKSPACE" "$other" agy SessionEnd '{}'
+    jq -e '.state == "ended"' "$child_pending/$other.state" >/dev/null
+    tree ""
+    agy_ask="$(cmux-municate ask agy-bound 'after unique rebind')"
+    check_binding agy-bound "$moved" agy-original
+    check_binding borrowed "$moved" other-registered
+    check_paste "$agy_ask" "$moved"
+    agy_reply="$(in_pane "$CHILD_WORKSPACE" "$moved" cmux-municate answer "$agy_ask" 'verified source')"
+    jq -se --arg id "$agy_reply" 'last | .id == $id and .from == "agy-bound"' "$identity_bus/bus.jsonl" >/dev/null
+    jq '.sessions.duplicate = .sessions["agy-bound"] | .meta.duplicate = .meta["agy-bound"]' "$identity_bus/sessions.json" > "$scratch/identity-registry"
+    mv "$scratch/identity-registry" "$identity_bus/sessions.json"
+    blocked_send env CMUX_WORKSPACE_ID="$CHILD_WORKSPACE" CMUX_SURFACE_ID="$moved" cmux-municate send sender 'ambiguous source'
+    grep -q 'source pane matches multiple registered sessions' "$scratch/error"
+    jq 'del(.sessions.duplicate,.meta.duplicate)' "$identity_bus/sessions.json" > "$scratch/identity-registry"
+    mv "$scratch/identity-registry" "$identity_bus/sessions.json"
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionEnd '{}'
+    blocked_send cmux-municate ask agy-bound 'cannot deliver to ended'
+    blocked_send cmux-municate ask all 'bound broadcasts must block'
+    grep -q '0 matching live panes' "$scratch/error" || fail 'bound broadcast did not reach identity validation'
+
+    # An explicit registry can bind from a Hook that ran before registration.
+    in_pane "$CMUX_WORKSPACE_ID" "$replacement" cmux-municate init grok-first >/dev/null
+    identity_hook "$CMUX_WORKSPACE_ID" "$replacement" grok SessionStart '{"sessionId":"first-hook"}'
+    check_binding grok-first "$replacement" first-hook
+    identity_hook "$CMUX_WORKSPACE_ID" "$replacement" grok SessionStart '{"session_id":"different-hook"}'
+    check_binding grok-first "$replacement" first-hook
+    cmux-municate dismiss --keep-pane grok-first >/dev/null
+    CMUX_MUNICATE_STATE_DIR="$scratch/hook-other-bus" identity_hook "$CHILD_WORKSPACE" "$other" grok SessionStart '{"session_id":"grok-original"}'
+    in_pane "$CHILD_WORKSPACE" "$other" cmux-municate init --as grok grok-bound >/dev/null
+    check_binding grok-bound "$other" grok-original
+    jq -e '.session_id == "grok-original"' "$child_pending/$other.grok.state" >/dev/null
+    export GROK_SCREEN=1
+    grok_ask_id="$(in_pane "$CHILD_WORKSPACE" "$other" cmux-municate ask sender 'answer after moving')"
+    identity_hook "$CHILD_WORKSPACE" "$other" grok SessionStart '{"sessionId":"unrelated"}'
+    expect_exit 1 cmux-municate answer "$grok_ask_id" 'saved before rebind'
+    grep -q 'was saved but not delivered' "$scratch/error"
+    saved_id="$(jq -sr 'last.id' "$identity_bus/bus.jsonl")"
+    cp "$identity_bus/bus.jsonl" "$scratch/identity-before-redelivery"
+    identity_hook "$CMUX_WORKSPACE_ID" "$replacement" grok SessionStart '{"sessionId":"grok-original"}'
+    [ "$(cmux-municate answer --redeliver "$grok_ask_id")" = "$saved_id" ]
+    check_binding grok-bound "$replacement" grok-original
+    check_paste "$saved_id" "$replacement"
+    cmp "$identity_bus/bus.jsonl" "$scratch/identity-before-redelivery"
+
+    # A mock nohup lets the test exercise queue enqueue/drain without a real worker.
+    queued_id="$(GROK_DRAFT=1 grok_async cmux-municate send grok-bound 'queued for original')"
+    identity_hook "$CMUX_WORKSPACE_ID" "$replacement" grok SessionStart '{"sessionId":"queue-intruder"}'
+    cp "$PASTE_LOG" "$scratch/identity-before-drain"
+    cmux-municate deliver --drain-grok "$CMUX_WORKSPACE_ID" "$replacement" idle
+    cmp "$PASTE_LOG" "$scratch/identity-before-drain"
+    jq -e --arg id "$queued_id" '.event.id == $id and .session_id == "grok-original"' "$pending/$replacement."*.json >/dev/null
+    check_binding grok-bound "$replacement" grok-original
+    identity_hook "$CMUX_WORKSPACE_ID" "$replacement" grok SessionStart '{"sessionId":"grok-original"}'
+    cmux-municate deliver --drain-grok "$CMUX_WORKSPACE_ID" "$replacement" idle
+    check_paste "$queued_id" "$replacement"
+    unset GROK_SCREEN
+
+    # Preserve a blocked cold entry, then restore it to a different workspace.
+    jq '{"agy-bound":{address:.sessions["agy-bound"],meta:.meta["agy-bound"]}}' "$identity_bus/sessions.json" > "$identity_bus/archived.json"
+    jq 'del(.sessions["agy-bound"],.meta["agy-bound"])' "$identity_bus/sessions.json" > "$scratch/identity-registry"
+    mv "$scratch/identity-registry" "$identity_bus/sessions.json"
+    blocked_send cmux-municate send agy-bound 'cold target unavailable'
+    jq -e 'has("agy-bound")' "$identity_bus/archived.json" >/dev/null
+    tree "$old"
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-original"}'
+    cold_id="$(cmux-municate send agy-bound 'cold target restored')"
+    check_binding agy-bound "$old" agy-original
+    check_paste "$cold_id" "$old"
+    jq -e 'has("agy-bound") | not' "$identity_bus/archived.json" >/dev/null
+
+    # Generic registration does not bind an unrelated Hook's state.
+    in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --as claude recovery >/dev/null
+    live_name="$(in_pane "$CHILD_WORKSPACE" "$other" cmux-municate init --as claude recovery | awk '{print $3}')"
+    [[ "$live_name" =~ ^recovery-[a-f0-9]{4}$ ]]
+    printf '%s\n' '{"windows":[{}]}' > "$CMUX_FIXTURE_TREE"
+    unknown_name="$(in_pane "$CHILD_WORKSPACE" "$moved" cmux-municate init --as claude recovery | awk '{print $3}')"
+    [[ "$unknown_name" =~ ^recovery-[a-f0-9]{4}$ ]]
+    tree ""
+    [ "$(in_pane "$CHILD_WORKSPACE" "$other" cmux-municate init --as claude recovery | awk '{print $3}')" = recovery ]
+    jq -e --arg a "$other" '.sessions.recovery == $a and (.meta.recovery | has("session_id") | not)' "$identity_bus/sessions.json" >/dev/null
+)
+echo 'ok - cmux identity binding, unique and cold rebind, blocked spoofing, safe redelivery and stale init'
 
 seed_registry() {
     local directory="$1" size="$2" now

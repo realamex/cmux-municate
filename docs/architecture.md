@@ -70,13 +70,14 @@ flowchart TD
 | 唤醒投递 | `cmux paste --submit`；单行 ≤ 200B 且无控制符内联，超限或多行落盘 `messages/<id>.md` + 50 字首行摘要 | `opencode api session.prompt`（`delivery: "queue"`）；≤ 32 KB 空行区隔全量内联，超限（或 `CMUX_MUNICATE_INLINE_MAX_BYTES=0`）落盘 + 首行摘要 |
 | 忙时与弹窗保护 | `agy` 驱动结合 Hook 状态机（`idle`/`busy`/`blocked`）与 `───` 分隔线屏读，`grok` 驱动结合 8 项 Grok 生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Notification`/`Stop`/`StopCancelled`/`StopFailure`/`SessionEnd`，过滤带 `subagentType` 的子会话事件，`Notification` 仅 `permission_prompt` 标 `blocked`、`idle_prompt` 标 `idle`，`Stop` 校验 `reason == "end_turn"`），忙时/弹窗落盘 `pending/` 等空闲自动排空；通用驱动失败后 60 秒异步补投 | OpenCode Server 原生队列，当前回合结束自动消费 |
 | 会话关闭（`cmux-municate dismiss`） | 先调 `cmux close-surface`；若为独立工作区最后窗格（`Cannot close the last surface`），自动反查所属工作区并带 `--force` 调用 `cmux close-workspace`；真实关闭失败保留注册 | 默认仅注销不删会话；显式传 `--delete-session` 调 `session.remove` |
-| 身份识别 | `CMUX_SURFACE_ID` | 优先 `OPENCODE_SESSION_ID`，无共享窗格碰撞 |
+| 身份识别 | `CMUX_SURFACE_ID`（带 Hook 驱动额外绑定只读 `meta.session_id`，投递与发信前核验窗格 `.state` 一致性） | 优先 `OPENCODE_SESSION_ID`，无共享窗格碰撞 |
 
 ### 2.2 声明式多 Harness 扩展与四级投递分发
 
 - **统一配置与常规 CLI 扩展**：`config.json`（`default_role`、`roles`、`harness_info`）统一承载角色路由与 Harness 静态能力。Harness 按 3 级选择（`--as` > `roles.<role>.default_harness` > `opencode`），并在建窗格/会话前先校验目标可执行文件可用性；模型按 5 级选择（`--model` > OpenCode `toolbar_preset` 三态 > 角色静态模型 > Harness 默认模型 > CLI 默认），`agy` 与 `grok` 额外支持启动前模型校验降级（`agy` 另支持 `<base>-<effort>` 目录兼容）。接入新的终端 Harness 只需新增 `harness_info` 配置，调用 `cmux-municate spawn --role <role> --task-file - <name>` 时无需传底层参数。
 - **单机全局通道与注册表治理**：
-  - 默认走 `default/` 全局通道跨工作区互通，按需用 `--channel <slug>` 隔离；`spawn`/`init` 遇 `sessions.json` 同名 key 免远程判活直接追加 4 位时间短 hash。
+  - 默认走 `default/` 全局通道跨工作区互通，按需用 `--channel <slug>` 隔离；`spawn` 遇 `sessions.json` 同名 key 免远程判活直接追加 4 位时间短 hash，`route: "cmux"` 的 `init` 仅在旧地址经完整终端清单（或 `opencode:` API）确认 `stale` 时允许原地覆盖以恢复原名，且清理同窗格别名时保留 `session_id` 不同的独立绑定。
+  - `route: "cmux"` 会话校验与按需重绑采用「公共层统一契约 + 驱动层薄适配」：具备 Hook 的驱动（首期为 `agy` 提取 `.conversationId`、`grok` 提取 `.sessionId // .session_id`，无该字段时优雅降级）负责写入窗格 `.state` 的 `session_id`，并由初次登记与 Hook 共同首次只读补写 `.meta.<name>.session_id`（无显式 `harness` 时同步记录 `meta.session_driver`），平时不因临时切窗格或切会话改写 `.sessions` 地址；公共投递层与冷表复活在原窗格失效、进程退出或切走会话时扫描完整存活终端清单中同驱动的 `.state` 按 `session_id` 反查，仅在唯一命中时原地重绑并保留该窗格既有其他登记，0/多命中（冷表保留不删）或源端身份偏移/多匹配均按阻塞报错停止；异步队列粘贴前同步复核 `session_id`，无 Hook 的通用 CLI（`claude`、`codex`、`opencode-pane` 等）走窗格存活校验 + `init` 原地覆盖 `stale`。
   - `dismiss --all-spawned` 仅关闭当前 `caller` 派生的子会话（`--all-in-channel` 才扩至全通道）；每次 `dismiss` 在活跃登记超过 30 条且距上次清理满 24 小时后，自动执行一次零 `session.get` 兜底清理（清已关窗格，将空闲超 3 天或超 60 条 LRU 且无未闭合 `ask` 的条目迁入上限 5000 条的 `archived.json`，老 `caller` 按旧短名访问时判活自动复活）。
   - `roster --probe` / `roster --prune` 优先调用 1 次无参 `opencode api session.list` 作快路径缓存（校验 `.time.archived == null`），未命中或失败条目回退 12 并发 `session.get`。
 - **四级投递分发规则（兜住手工 `cmux-municate init` 的无 `.meta` 窗格）**：

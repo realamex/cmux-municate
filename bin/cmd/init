@@ -51,16 +51,39 @@ if [ "$route" = api ]; then
     name="$(CMUX_MUNICATE_REGISTER_SELF=1 CMUX_MUNICATE_TRUST_TARGET="$address" \
         municate_register_target "$address" "$name" "$(jq -nc --arg h "$harness" '{harness:$h,route:"api",self:true}')")"
 else
-    name="$(municate_collision_name "$name" "$address")"
+    old_address="$(jq -r --arg n "$name" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
+    stale=0
+    if [ -n "$old_address" ] && [ "$old_address" != "$address" ]; then
+        if municate_is_opencode_target "$old_address"; then
+            status=0
+            municate_opencode_session_alive "${old_address#opencode:}" || status=$?
+            [ "$status" -ne 1 ] || stale=1
+        elif live="$(municate_live_surfaces confirmed 2>/dev/null)" && ! grep -qxF -- "$old_address" <<< "$live"; then
+            stale=1
+        fi
+    fi
+    if [ "$stale" -eq 0 ] || [ -d "$CMUX_MUNICATE_DIR/$name.spawn.lock" ]; then
+        name="$(municate_collision_name "$name" "$address")"
+    fi
+    binding='{}'
+    if [[ "$address" != surface:* ]]; then
+        binding="$(municate_initial_pane_binding "$harness" "${CMUX_WORKSPACE_ID:-}" "$address")"
+    elif location="$(municate_cmux_terminal "$address" 2>/dev/null)"; then
+        binding="$(municate_initial_pane_binding "$harness" "$(jq -r '.workspace_id' <<< "$location")" "$(jq -r '.id' <<< "$location")")"
+    fi
     tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")"
     trap 'rm -f "$tmp"; agent_operation_unlock' EXIT
-    jq --arg n "$name" --arg a "$address" --arg h "$harness" --argjson now "$(date +%s)" '
-        (.sessions | to_entries | map(select(.value == $a and .key != $n) | [.key])) as $aliases |
+    jq --arg n "$name" --arg a "$address" --arg h "$harness" --argjson binding "$binding" --argjson now "$(date +%s)" '
+        .meta as $meta |
+        ((if .sessions[$n] == $a then $meta[$n].session_id else null end) // $binding.session_id // "") as $sid |
+        (.sessions | to_entries | map(select(.value == $a and .key != $n) |
+            select(($meta[.key].session_id // "") | . == "" or . == $sid) | [.key])) as $aliases |
         .sessions |= delpaths($aliases) | .meta |= ((. // {}) | delpaths($aliases)) |
         (if .sessions[$n] != $a then del(.meta[$n]) else . end) |
         .sessions[$n] = $a |
         .meta[$n] += ({registered_at:(.meta[$n].registered_at // $now)} +
-            (if $h == "" then {} else {harness:$h,route:"cmux"} end))
+            (if $h == "" then {} else {harness:$h,route:"cmux"} end)) |
+        if (.meta[$n].session_id // "") == "" then .meta[$n] += $binding else . end
     ' "$CMUX_MUNICATE_SESSIONS_FILE" > "$tmp"
     mv "$tmp" "$CMUX_MUNICATE_SESSIONS_FILE"
 fi
