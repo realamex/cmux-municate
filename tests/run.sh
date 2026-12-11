@@ -588,6 +588,24 @@ update_config 'del(.harness_info.opencode.default_model)'
 expect_api_model l5-cli '' '' --role plan
 echo 'ok - five model levels, toolbar preset states, role fallback and Plan model precedence'
 
+expect_exit 2 cmux-municate spawn --as opencode --role exec --mode build --no-say oc-cli-mode-blocked
+update_config '.roles.research = {default_harness:"opencode",harnesses:{opencode:{mode:"research",model:"fixture/research-fast",toolbar_preset:null}}}'
+FAKE_CREATED=ses_research1 WORKSPACE_LOG="$scratch/research-tui" \
+    cmux-municate spawn --role research --no-say oc-research >/dev/null
+jq -se '[.[] | select(.action == "session.create")][-1].payload |
+    .agent == "research" and .title == "oc-research (research)" and
+    .metadata["cmux-municate"].profile == null and
+    (.model.providerID + "/" + .model.id) == "fixture/research-fast"' "$API_LOG" >/dev/null
+jq -e '.meta["oc-research"].agent == "research"' "$BUS/sessions.json" >/dev/null
+cmux-municate dismiss oc-research >/dev/null
+update_config '.roles.research.harnesses.opencode = {mode:"build",models:{plan:"fixture/plan",build:"fixture/build"},toolbar_preset:null}'
+FAKE_CREATED=ses_research2 WORKSPACE_LOG="$scratch/research-tui" \
+    cmux-municate spawn --role research --no-say oc-research-build >/dev/null
+jq -se '[.[] | select(.action == "session.create")][-1].payload |
+    .agent == "build" and (.model.providerID + "/" + .model.id) == "fixture/build"' "$API_LOG" >/dev/null
+cmux-municate dismiss oc-research-build >/dev/null
+echo 'ok - OpenCode API blocks CLI --mode while honoring configured role mode and mode-matched models'
+
 update_config '
     .roles.agy = {default_harness:"agy",harnesses:{agy:{model:"unavailable#high",mode:"plan"}}} |
     .harness_info.agy.default_model = "available" |

@@ -18,7 +18,7 @@
 ### 1.2 硬边界与设计约束
 
 1. **全 CLI、零仓库污染**：纯 Bash + `jq` + `cmux` CLI；默认外置单机全局通道（`${XDG_STATE_HOME:-~/.local/state}/cmux-municate/default/`），不在业务仓库写入任何文件。
-2. **人在回路门禁**：OpenCode 路由（`route: "api"`）强锁 `plan` 模式启动，禁止通过命令行切 Build，必须等人核对方案并手动切 Build 授权落盘；不设无人值守超时打断，保障人工审阅节奏。
+2. **人在回路门禁**：OpenCode 路由（`route: "api"`）默认强锁 `plan` 模式启动并禁止通过命令行 `--mode` 覆写，编码角色（`exec`/`plan`/`general`）必须等人核对方案并手动切 Build 授权落盘；仅允许用户在静态配置 `roles.<role>.harnesses.opencode.mode` 中为非编码角色（如 `research`）声明专用主代理起步；不设无人值守超时打断，保障人工审阅节奏。
 3. **严禁自动关闭会话**：复审通过后保留子会话承接后续跟进，仅在人工显式执行 `cmux-municate dismiss` 时清理。
 4. **术语统一**：注册表中性成员统一称 `session`（`sessions.json`），派生与问答相对关系称 `caller` / `callee`，消息收发方称 `from` / `to`，多路由目标统一称 `address`，底层工具类型统一称 `harness`，消息投递动作统一称 `deliver`。
 
@@ -66,7 +66,7 @@ flowchart TD
 |---|---|---|
 | 适用 Harness | `agy`、`grok`、`opencode-pane`、`claude`、`codex` 及任意声明式新增的终端 CLI | `opencode` |
 | `sessions.json` 地址 | `<CMUX_SURFACE_ID>`（UUID 或 `surface:N`） | `opencode:<ses_...>` |
-| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启骨架（`agy` 用 `flag:-i`，`grok` 用 `positional`），并在解析出新工作区后 best-effort 重排至源会话正下方；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（强锁 `agent: "plan"`，3 次因果串行 API 调用）；按 `spawn_cwd: "~"` 统一归属 `$HOME`，复用已有 `$HOME` 工作区，仅无匹配 TUI 时自动拉起一个（不注入 `CMUX_MUNICATE_STATE_DIR`） |
+| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启骨架（`agy` 用 `flag:-i`，`grok` 用 `positional`），并在解析出新工作区后 best-effort 重排至源会话正下方；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（默认强锁 `agent: "plan"`，禁命令行 `--mode`，仅按静态角色配置 `roles.<role>.harnesses.opencode.mode` 允许非编码角色指定主代理，3 次因果串行 API 调用）；按 `spawn_cwd: "~"` 统一归属 `$HOME`，复用已有 `$HOME` 工作区，仅无匹配 TUI 时自动拉起一个（不注入 `CMUX_MUNICATE_STATE_DIR`） |
 | 唤醒投递 | `cmux paste --submit`；单行 ≤ 200B 且无控制符内联，超限或多行落盘 `messages/<id>.md` + 50 字首行摘要 | `opencode api session.prompt`（`delivery: "queue"`）；≤ 32 KB 空行区隔全量内联，超限（或 `CMUX_MUNICATE_INLINE_MAX_BYTES=0`）落盘 + 首行摘要 |
 | 忙时与弹窗保护 | `agy` 驱动结合 Hook 状态机（`idle`/`busy`/`blocked`）与 `───` 分隔线屏读，`grok` 驱动结合 8 项 Grok 生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Notification`/`Stop`/`StopCancelled`/`StopFailure`/`SessionEnd`，过滤带 `subagentType` 的子会话事件，`Notification` 仅 `permission_prompt` 标 `blocked`、`idle_prompt` 标 `idle`，`Stop` 校验 `reason == "end_turn"`），忙时/弹窗落盘 `pending/` 等空闲自动排空；通用驱动失败后 60 秒异步补投 | OpenCode Server 原生队列，当前回合结束自动消费 |
 | 会话关闭（`cmux-municate dismiss`） | 先调 `cmux close-surface`；若为独立工作区最后窗格（`Cannot close the last surface`），自动反查所属工作区并带 `--force` 调用 `cmux close-workspace`；真实关闭失败保留注册 | 默认仅注销不删会话；显式传 `--delete-session` 调 `session.remove` |

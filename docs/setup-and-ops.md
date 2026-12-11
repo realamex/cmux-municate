@@ -41,7 +41,7 @@ Grok Build 运行 `./install.sh --install-grok-hooks` 安装忙时排队 Hook（
 
 - `default_role` 用于未指定 `--role` 的调用；内置默认是 `exec`。每个 `roles.<role>` 可设 `default_harness` 和 `harnesses.<name>` 的模型、模式等参数。Harness 按 `--as`、角色默认、`opencode` 的顺序选择；未定义的角色会告警并跳过角色参数。
 - `harness_info.<name>` 定义 `launch`、路由、驱动和兜底参数。`launch` 可使用命令名、`~/` 开头的路径和固定启动参数；找不到最终选中的 Harness 时，命令会在创建会话前报错，并列出已安装的选项。
-- 模型按 `--model`、OpenCode API 工具栏预设、角色模型、Harness 默认、CLI 自身默认的顺序选择。`--model default` 或 `--model -` 直接使用 CLI 默认。对于 OpenCode，角色模型用 `models.plan`（或 `model`），Harness 默认用 `default_models.plan`（或 `default_model`）。`toolbar_preset` 缺省时按角色名查预设，字符串指定预设，`null` 跳过预设。未命中时使用静态模型；没有 `prompt-toolbar` 时，人工切换到 Build 由 OpenCode 的原生模型设置接管。
+- 模型按 `--model`、OpenCode API 工具栏预设、角色模型、Harness 默认、CLI 自身默认的顺序选择。`--model default` 或 `--model -` 直接使用 CLI 默认。对于 OpenCode（`route: "api"`），命令行继续禁止 `--mode`，默认起步主代理为 `plan`；仅可在用户静态配置 `roles.<role>.harnesses.opencode.mode` 中为非编码角色（如 `research`）指定专用主代理（例如仅放行报告目录写权限的 `~/.config/opencode/agents/research.md`）。静态模型按当前起步模式读取 `models.<mode>`（回退 `model` / `models.plan`），Harness 默认按 `default_models.<mode>`（回退 `default_models.plan` / `default_model`）。`toolbar_preset` 缺省时按角色名查预设，字符串指定预设，`null` 跳过预设。未命中时使用静态模型；没有 `prompt-toolbar` 时，人工切换到 Build 由 OpenCode 的原生模型设置接管。
 - `agy` 与 `grok` 静态角色模型不可用时会尝试 Harness 默认，再使用 CLI 默认；`agy` 配置 `<base>#<effort>` 时优先匹配基础 ID，未命中则自动匹配 `agy models` 中的 `<base>-<effort>` 并省略重复 `--effort`；`grok` 解析 `grok models` 输出中 `  - <id>` / `  * <id> (default)` 列表行校验模型 ID（命令失败时降级回 CLI 默认），并配合 `effort_flag`（`--reasoning-effort`）传递角色 `effort`。`--mode` 优先于角色 `mode` 和 Harness 的 `default_mode`；`default` 或 `-` 使用 CLI 自身模式。
 
 配置文件存在但 JSON 语法无效时命令直接报错退出；修改后可用 `cmux-municate config` 核对最终生效值。

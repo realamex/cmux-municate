@@ -154,8 +154,9 @@ agent_opencode_has_live_tui() {
 }
 
 opencode_spawn() {
-    local target_dir opencode_mode=plan toolbar_preset model_json context payload created sid meta_model meta id result
+    local target_dir toolbar_preset model_json context payload created sid meta_model meta id result
     local tui_status=0
+    opencode_mode="${opencode_mode:-plan}"
     target_dir="$(agent_harness_spawn_cwd "$harness")" || return 1
     toolbar_preset=""
     model_json=""

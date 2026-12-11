@@ -173,7 +173,7 @@ ready_timeout="${ready_timeout:-25}"
 [ "$tab_mode" -eq 0 ] || { [ "$new_workspace" -eq 0 ] && [ "$split_mode" -eq 0 ]; } || usage
 if [ "$route" = api ]; then
     [ "$new_workspace" -eq 0 ] && [ -z "$target_workspace" ] && [ "$split_mode" -eq 0 ] && [ "$tab_mode" -eq 0 ] && [ "$focus" = false ] || usage
-    [ -z "$mode_override" ] || { echo 'cmux-municate spawn: API sessions start in Plan mode' >&2; exit 2; }
+    [ -z "$mode_override" ] || { echo 'cmux-municate spawn: API sessions do not accept --mode; configure roles.<role>.harnesses.opencode.mode instead' >&2; exit 2; }
 fi
 if [ -n "$task_file" ]; then
     [ "$task_set" -eq 0 ] || usage
@@ -188,9 +188,24 @@ esac
 case "$ready_timeout" in
     ''|*[!0-9]*) echo "cmux-municate spawn: --ready-timeout must be a whole number of seconds" >&2; exit 2;;
 esac
+opencode_mode="plan"
 if [ "$driver" = opencode ] || [ "$(agent_harness_field "$harness" model_style)" = opencode ]; then
-    role_model="$(jq -r '.models.plan // .model // empty' <<< "$role_settings")"
-    default_model="$(agent_harness_field "$harness" default_models | jq -r '.plan // empty')"
+    if [ "$route" = api ]; then
+        configured_opencode_mode="$(jq -r '.mode // empty' <<< "$role_settings")"
+        case "$configured_opencode_mode" in
+            ''|default|-) opencode_mode="plan";;
+            *)
+                if [[ "$configured_opencode_mode" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+                    opencode_mode="$configured_opencode_mode"
+                else
+                    echo "cmux-municate spawn: invalid configured OpenCode mode '$configured_opencode_mode'" >&2
+                    exit 2
+                fi
+                ;;
+        esac
+    fi
+    role_model="$(jq -r --arg mode "$opencode_mode" '.models[$mode] // .model // .models.plan // empty' <<< "$role_settings")"
+    default_model="$(agent_harness_field "$harness" default_models | jq -r --arg mode "$opencode_mode" '.[$mode] // .plan // empty')"
     default_model="${default_model:-$(agent_harness_field "$harness" default_model)}"
 else
     role_model="$(jq -r '.model // empty' <<< "$role_settings")"
