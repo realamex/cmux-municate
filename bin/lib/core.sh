@@ -373,6 +373,7 @@ municate_append_event() (
 municate_current_session() {
     local surface="${CMUX_SURFACE_ID:-}" workspace="${CMUX_WORKSPACE_ID:-}" ref="" location entries name sid driver harness
     local first="" matched="" bound=0
+    local mismatched=() names
     [ -f "$CMUX_MUNICATE_SESSIONS_FILE" ] || return 0
     if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
         name="$(municate_name_by_address "opencode:$OPENCODE_SESSION_ID")" || return 1
@@ -406,7 +407,10 @@ municate_current_session() {
             harness="$(jq -r '.meta.harness // empty' <<< "$location")" || return 1
             driver="$(municate_pane_driver "$harness" "$workspace" "$surface")" || return 1
         fi
-        [ "$(municate_pane_session_id "$driver" "$workspace" "$surface")" = "$sid" ] || continue
+        if [ "$(municate_pane_session_id "$driver" "$workspace" "$surface")" != "$sid" ]; then
+            mismatched+=("$name")
+            continue
+        fi
         if [ -n "$matched" ]; then
             echo "$AGENT_CMD: source pane matches multiple registered sessions; blocked" >&2
             return 1
@@ -414,7 +418,10 @@ municate_current_session() {
         matched="$name"
     done <<< "$entries"
     if [ "$bound" -eq 1 ] && [ -z "$matched" ]; then
-        echo "$AGENT_CMD: source session identity does not match its registration; blocked" >&2
+        names="$(IFS=,; printf '%s' "${mismatched[*]}")"
+        name='<name>'
+        [ "${#mismatched[@]}" -ne 1 ] || name="${mismatched[0]}"
+        echo "$AGENT_CMD: source session identity does not match its registration ($names); blocked — run 'cmux-municate init --rebind $name' to rebind" >&2
         return 1
     fi
     printf '%s\n' "${matched:-$first}"
@@ -440,18 +447,20 @@ municate_wait_for_registration() (
 
 # Called with the address lock held, after publishing the registry row.
 municate_finish_registration() {
-    local address="$1" name="$2" before="$3" after="$4" previous="${5:-}" saved="${6:-null}"
+    local address="$1" name="$2" before="$3" after="$4" previous="${5:-}" saved="${6:-null}" aliases="${7:-}"
+    [ -n "$aliases" ] || aliases='{}'
     municate_put_opencode_context "$address" "$name" && return 0
     echo "${AGENT_CMD}: failed to write context for $address" >&2
-    agent_registry_update --arg n "$name" --arg previous "$previous" --argjson saved "$saved" --argjson before "$before" --argjson after "$after" '
+    agent_registry_update --arg n "$name" --arg previous "$previous" --argjson saved "$saved" --argjson before "$before" --argjson after "$after" --argjson aliases "$aliases" '
         if [.sessions[$n], .meta[$n]] != $after then .
         else
             (if $before[0] == null then del(.sessions[$n]) else .sessions[$n] = $before[0] end) |
             (if $before[1] == null then del(.meta[$n]) else .meta[$n] = $before[1] end) |
-            if $previous != "" and .sessions[$previous] == null then
-                .sessions[$previous] = $saved[0] |
-                if $saved[1] == null then . else .meta[$previous] = $saved[1] end
-            else . end
+            reduce (($aliases + (if $previous == "" then {} else {($previous):$saved} end)) | to_entries[]) as $alias (. ;
+                if .sessions | has($alias.key) then . else
+                    .sessions[$alias.key] = $alias.value[0] |
+                    if $alias.value[1] == null then . else .meta[$alias.key] = $alias.value[1] end
+                end)
         end
     ' || echo "${AGENT_CMD}: failed to roll back registry row for $address" >&2
     return 1

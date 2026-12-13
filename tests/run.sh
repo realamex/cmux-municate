@@ -114,6 +114,7 @@ case "$action" in
         ;;
     experimental.session.instructions.entry.put)
         [ ! -d "$BUS/registry.lock" ] || exit 8
+        [ ! -d "${CMUX_MUNICATE_STATE_DIR:-$BUS}/registry.lock" ] || exit 8
         [ "${FAIL_CONTEXT:-0}" = 0 ] || exit 9
         ;;
     experimental.session.instructions.entry.list) jq -nc --arg bus "${FAKE_CONTEXT:-$BUS}" '{data:[{key:"cmux-municate",value:{bus_dir:$bus}}]}';;
@@ -770,7 +771,7 @@ unset GROK_SCREEN
 echo 'ok - Grok eight Hook transitions, stale/child events, pending retry and cleanup'
 
 (
-    identity_bus="$scratch/identity-bus"
+    identity_bus="$scratch/identity bus"
     export CMUX_MUNICATE_STATE_DIR="$identity_bus"
     export CMUX_FIXTURE_TREE="$scratch/identity-tree" PASTE_LOG="$scratch/identity-paste"
     old=55555555-5555-5555-5555-555555555555
@@ -903,6 +904,115 @@ echo 'ok - Grok eight Hook transitions, stale/child events, pending retry and cl
     tree ""
     [ "$(in_pane "$CHILD_WORKSPACE" "$other" cmux-municate init --as claude recovery | awk '{print $3}')" = recovery ]
     jq -e --arg a "$other" '.sessions.recovery == $a and (.meta.recovery | has("session_id") | not)' "$identity_bus/sessions.json" >/dev/null
+
+    tree "$old"
+    jq '.meta["agy-bound"] += {caller:"sender",model:"fixture",spawned_at:"original"}' "$identity_bus/sessions.json" > "$scratch/identity-registry"
+    mv "$scratch/identity-registry" "$identity_bus/sessions.json"
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-new"}'
+    cp "$identity_bus/sessions.json" "$scratch/rebind-before"
+    expect_exit 1 in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init agy-bound
+    grep -Fq 'init --rebind agy-bound' "$scratch/error"
+    cmp "$scratch/rebind-before" "$identity_bus/sessions.json"
+    blocked_send in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate send sender 'before explicit rebind'
+    grep -Fq 'source session identity does not match its registration (agy-bound)' "$scratch/error"
+    grep -Fq 'init --rebind agy-bound' "$scratch/error"
+
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionStart '{"conversationId":"agy-original"}'
+    expect_exit 1 in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --rebind agy-bound
+    grep -Fq 'still active in another pane' "$scratch/error"
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-original"}'
+    expect_exit 1 in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --rebind agy-bound
+    grep -Fq 'still active in another pane' "$scratch/error"
+    printf '%s\n' '{"windows":[{}]}' > "$CMUX_FIXTURE_TREE"
+    expect_exit 1 env OPENCODE_SESSION_ID=ses_rebind cmux-municate init --opencode --rebind agy-bound
+    grep -Fq 'cannot obtain live cmux terminal inventory' "$scratch/error"
+    tree "$old"
+    expect_exit 1 in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --rebind missing
+    grep -Fq 'cannot rebind unknown session' "$scratch/error"
+    expect_exit 1 in_pane "$CMUX_WORKSPACE_ID" "$replacement" cmux-municate init --as agy --rebind agy-bound
+    grep -Fq 'current Hook session ID unavailable' "$scratch/error"
+    cmp "$scratch/rebind-before" "$identity_bus/sessions.json"
+
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionEnd '{}'
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-new"}'
+    in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --rebind agy-bound >/dev/null
+    check_binding agy-bound "$old" agy-new
+    jq -e '.meta["agy-bound"] | .caller == "sender" and .harness == "agy" and .model == "fixture"' "$identity_bus/sessions.json" >/dev/null
+    delivered="$(cmux-municate send agy-bound 'after explicit rebind')"
+    check_paste "$delivered" "$old"
+    in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate send sender 'outbound after rebind' >/dev/null
+    in_pane "$CMUX_WORKSPACE_ID" "$old" env FAKE_CREATED=ses_rebind_child cmux-municate spawn --as opencode --no-say rebind-child >/dev/null
+    jq -e '.meta["rebind-child"].caller == "agy-bound"' "$identity_bus/sessions.json" >/dev/null
+
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionEnd '{}'
+    OPENCODE_SESSION_ID=ses_rebind_old cmux-municate init --opencode --rebind agy-bound >/dev/null
+    jq -e '.meta["agy-bound"] | .route == "api" and .harness == "opencode" and .opencode_session_id == "ses_rebind_old" and
+        .caller == "sender" and .spawned_at == "original" and (has("session_id") or has("session_driver") | not)' "$identity_bus/sessions.json" >/dev/null
+    OPENCODE_SESSION_ID=ses_rebind_new cmux-municate init --opencode fork-alias >/dev/null
+    jq '.sessions["second-alias"] = .sessions["fork-alias"]' "$identity_bus/sessions.json" > "$scratch/identity-registry"
+    mv "$scratch/identity-registry" "$identity_bus/sessions.json"
+    cp "$identity_bus/sessions.json" "$scratch/rebind-before"
+    expect_exit 1 env OPENCODE_SESSION_ID=ses_rebind_new FAIL_CONTEXT=1 cmux-municate init --opencode --rebind agy-bound
+    grep -Fq 'failed to write context' "$scratch/error"
+    jq -S . "$scratch/rebind-before" > "$scratch/rebind-expected"
+    jq -S . "$identity_bus/sessions.json" > "$scratch/rebind-actual"
+    cmp "$scratch/rebind-expected" "$scratch/rebind-actual"
+    OPENCODE_SESSION_ID=ses_rebind_new cmux-municate init --opencode --rebind agy-bound >/dev/null
+    jq -e '.sessions["agy-bound"] == "opencode:ses_rebind_new" and (.sessions | has("fork-alias") or has("second-alias") | not) and
+        (.meta["agy-bound"] | .caller == "sender" and .model == "fixture")' "$identity_bus/sessions.json" >/dev/null
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy SessionStart '{"conversationId":"agy-rebound"}'
+    in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate init --rebind agy-bound >/dev/null
+    check_binding agy-bound "$old" agy-rebound
+    jq -e '.meta["agy-bound"] | .route == "cmux" and .caller == "sender" and .spawned_at == "original" and
+        (has("opencode_session_id") or has("agent") or has("harness") | not)' "$identity_bus/sessions.json" >/dev/null
+    echo 'ok - T1–T5 explicit rebind, source hints, cross-route guard and API alias rollback'
+
+    export AGY_BRAIN_DIR="$scratch/agy-brain"
+    transcript() {
+        local path="$AGY_BRAIN_DIR/$1/.system_generated/logs"
+        shift
+        mkdir -p "$path"
+        printf '%s\n' "$@" > "$path/transcript.jsonl"
+    }
+    user_input() { jq -nc --arg content "$1" '{type:"USER_INPUT",content:$content}'; }
+    event_header() {
+        jq -r --arg id "$1" 'select(.text | contains(" · " + $id + " ")) | .text | split("\n")[0]' "$PASTE_LOG"
+    }
+    auto_hook() {
+        identity_hook "$CMUX_WORKSPACE_ID" "$old" agy PreInvocation "$(jq -nc --arg sid "$1" '{conversationId:$sid}')"
+    }
+    task_event="$(cmux-municate send agy-bound 'original task')"
+    header="$(event_header "$task_event")"
+    wrong_target="$(event_header "$(in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate send sender 'other task')")"
+    cp "$identity_bus/sessions.json" "$scratch/rebind-before"
+    transcript agy-automatic '{"type":"METADATA"}' '{' "$(user_input "$(printf '<USER_REQUEST>\n%s\n</USER_REQUEST>' "$header")")"
+    auto_hook agy-automatic
+    check_binding agy-bound "$old" agy-automatic
+    jq -e --slurpfile before "$scratch/rebind-before" '. == ($before[0] | .meta["agy-bound"].session_id = "agy-automatic")' "$identity_bus/sessions.json" >/dev/null
+    identity_hook "$CMUX_WORKSPACE_ID" "$old" agy Stop '{"conversationId":"agy-automatic"}'
+    delivered="$(cmux-municate send agy-bound 'after automatic rebind')"
+    check_paste "$delivered" "$old"
+    outbound="$(in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate send sender 'outbound after automatic rebind')"
+    jq -se --arg id "$outbound" 'last | .id == $id and .from == "agy-bound"' "$identity_bus/bus.jsonl" >/dev/null
+    echo 'ok - T6 AGY first user input rebind and bidirectional delivery'
+
+    cp "$identity_bus/sessions.json" "$scratch/rebind-before"
+    no_auto_rebind() {
+        local sid="$1"; shift
+        transcript "$sid" "$@"
+        auto_hook "$sid"
+        cmp "$scratch/rebind-before" "$identity_bus/sessions.json"
+        blocked_send in_pane "$CMUX_WORKSPACE_ID" "$old" cmux-municate send sender 'must stay blocked'
+        grep -Fq 'source session identity does not match its registration' "$scratch/error"
+    }
+    no_auto_rebind ordinary-first "$(user_input 'unrelated first input')" "$(user_input "$header")"
+    no_auto_rebind quoted-header "$(user_input "quoted inline: $header")"
+    no_auto_rebind other-target "$(user_input "$wrong_target")"
+    no_auto_rebind other-type "$(user_input "${header/send/ask}")"
+    no_auto_rebind other-channel "$(user_input "${header% state-dir=*} channel=other]")"
+    identity_hook "$CHILD_WORKSPACE" "$moved" agy SessionStart '{"conversationId":"agy-automatic"}'
+    no_auto_rebind live-elsewhere "$(user_input "$header")"
+    echo 'ok - T7 later input, quoted or mismatched doorbells, and live-pane takeover blocked'
 )
 echo 'ok - cmux identity binding, unique and cold rebind, blocked spoofing, safe redelivery and stale init'
 

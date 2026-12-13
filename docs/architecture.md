@@ -66,9 +66,9 @@ flowchart TD
 |---|---|---|
 | 适用 Harness | `agy`、`grok`、`opencode-pane`、`claude`、`codex` 及任意声明式新增的终端 CLI | `opencode` |
 | `sessions.json` 地址 | `<CMUX_SURFACE_ID>`（UUID 或 `surface:N`） | `opencode:<ses_...>` |
-| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启骨架（`agy` 用 `flag:-i`，`grok` 用 `positional`），并在解析出新工作区后 best-effort 重排至源会话正下方；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（默认强锁 `agent: "plan"`，禁命令行 `--mode`，仅按静态角色配置 `roles.<role>.harnesses.opencode.mode` 允许非编码角色指定主代理，3 次因果串行 API 调用）；按 `spawn_cwd: "~"` 统一归属 `$HOME`，复用已有 `$HOME` 工作区，仅无匹配 TUI 时自动拉起一个（不注入 `CMUX_MUNICATE_STATE_DIR`） |
+| 派生方式 | `generic.sh` 统一承接：`placement: "workspace"` 走 `cmux new-workspace --command` + `initial_prompt_style` 直启，并将新工作区 best-effort 重排至源会话正下方；`tab`/`split` 走通用建窗格与就绪探测 | `opencode.sh` 调 `opencode api session.create`（默认强锁 `plan`，禁命令行 `--mode`，仅静态配置允许非编码角色指定主代理）；统一归属 `$HOME` 并复用已有活跃 TUI，缺失时自动拉起 |
 | 唤醒投递 | `cmux paste --submit`；单行 ≤ 200B 且无控制符内联，超限或多行落盘 `messages/<id>.md` + 50 字首行摘要 | `opencode api session.prompt`（`delivery: "queue"`）；≤ 32 KB 空行区隔全量内联，超限（或 `CMUX_MUNICATE_INLINE_MAX_BYTES=0`）落盘 + 首行摘要 |
-| 忙时与弹窗保护 | `agy` 驱动结合 Hook 状态机（`idle`/`busy`/`blocked`）与 `───` 分隔线屏读，`grok` 驱动结合 8 项 Grok 生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Notification`/`Stop`/`StopCancelled`/`StopFailure`/`SessionEnd`，过滤带 `subagentType` 的子会话事件，`Notification` 仅 `permission_prompt` 标 `blocked`、`idle_prompt` 标 `idle`，`Stop` 校验 `reason == "end_turn"`），忙时/弹窗落盘 `pending/` 等空闲自动排空；通用驱动失败后 60 秒异步补投 | OpenCode Server 原生队列，当前回合结束自动消费 |
+| 忙时与弹窗保护 | `agy` 与 `grok` 驱动结合生命周期 Hook 状态机、底部屏读与 `pending/` 队列等空闲自动排空（细节见 [implementation.md](implementation.md)）；通用驱动失败后 60 秒异步补投 | OpenCode Server 原生队列，当前回合结束自动消费 |
 | 会话关闭（`cmux-municate dismiss`） | 先调 `cmux close-surface`；若为独立工作区最后窗格（`Cannot close the last surface`），自动反查所属工作区并带 `--force` 调用 `cmux close-workspace`；真实关闭失败保留注册 | 默认仅注销不删会话；显式传 `--delete-session` 调 `session.remove` |
 | 身份识别 | `CMUX_SURFACE_ID`（带 Hook 驱动额外绑定只读 `meta.session_id`，投递与发信前核验窗格 `.state` 一致性） | 优先 `OPENCODE_SESSION_ID`，无共享窗格碰撞 |
 
@@ -77,7 +77,7 @@ flowchart TD
 - **统一配置与常规 CLI 扩展**：`config.json`（`default_role`、`roles`、`harness_info`）统一承载角色路由与 Harness 静态能力。Harness 按 3 级选择（`--as` > `roles.<role>.default_harness` > `opencode`），并在建窗格/会话前先校验目标可执行文件可用性；模型按 5 级选择（`--model` > OpenCode `toolbar_preset` 三态 > 角色静态模型 > Harness 默认模型 > CLI 默认），`agy` 与 `grok` 额外支持启动前模型校验降级（`agy` 另支持 `<base>-<effort>` 目录兼容）。接入新的终端 Harness 只需新增 `harness_info` 配置，调用 `cmux-municate spawn --role <role> --task-file - <name>` 时无需传底层参数。
 - **单机全局通道与注册表治理**：
   - 默认走 `default/` 全局通道跨工作区互通，按需用 `--channel <slug>` 隔离；`spawn` 遇 `sessions.json` 同名 key 免远程判活直接追加 4 位时间短 hash，`route: "cmux"` 的 `init` 仅在旧地址经完整终端清单（或 `opencode:` API）确认 `stale` 时允许原地覆盖以恢复原名，且清理同窗格别名时保留 `session_id` 不同的独立绑定。
-  - `route: "cmux"` 会话校验与按需重绑采用「公共层统一契约 + 驱动层薄适配」：具备 Hook 的驱动（首期为 `agy` 提取 `.conversationId`、`grok` 提取 `.sessionId // .session_id`，无该字段时优雅降级）负责写入窗格 `.state` 的 `session_id`，并由初次登记与 Hook 共同首次只读补写 `.meta.<name>.session_id`（无显式 `harness` 时同步记录 `meta.session_driver`），平时不因临时切窗格或切会话改写 `.sessions` 地址；公共投递层与冷表复活在原窗格失效、进程退出或切走会话时扫描完整存活终端清单中同驱动的 `.state` 按 `session_id` 反查，仅在唯一命中时原地重绑并保留该窗格既有其他登记，0/多命中（冷表保留不删）或源端身份偏移/多匹配均按阻塞报错停止；异步队列粘贴前同步复核 `session_id`，无 Hook 的通用 CLI（`claude`、`codex`、`opencode-pane` 等）走窗格存活校验 + `init` 原地覆盖 `stale`。
+  - `route: "cmux"` 会话校验与按需重绑采用「公共层统一契约 + 驱动层薄适配」：具备 Hook 的驱动（`agy`、`grok`）将底层逻辑会话 ID 写入窗格 `.state` 并首次只读补写 `.meta.<name>.session_id`；投递与冷表复活在原窗格失效或切走会话时按 `session_id` 唯一反查重绑，0/多命中与源端身份偏移均按阻塞报错停止；当底层会话 ID 因撤销首条消息重发或 Fork 变更时，全 Harness 统一支持 `cmux-municate init [--opencode] --rebind <name>` 显式接管（保留派生元数据并禁止抢占异窗格存活会话），`agy` 额外支持基于首条 `USER_INPUT` 独立门铃头行与 `bus.jsonl` 事件核验的受控自动重绑（设计见 [session-rebind-design.md](session-rebind-design.md)，施工细节见 [implementation.md](implementation.md)）。
   - `dismiss --all-spawned` 仅关闭当前 `caller` 派生的子会话（`--all-in-channel` 才扩至全通道）；每次 `dismiss` 在活跃登记超过 30 条且距上次清理满 24 小时后，自动执行一次零 `session.get` 兜底清理（清已关窗格，将空闲超 3 天或超 60 条 LRU 且无未闭合 `ask` 的条目迁入上限 5000 条的 `archived.json`，老 `caller` 按旧短名访问时判活自动复活）。
   - `roster --probe` / `roster --prune` 优先调用 1 次无参 `opencode api session.list` 作快路径缓存（校验 `.time.archived == null`），未命中或失败条目回退 12 并发 `session.get`。
 - **四级投递分发规则（兜住手工 `cmux-municate init` 的无 `.meta` 窗格）**：
@@ -85,14 +85,8 @@ flowchart TD
   2. 查询 `sessions.json` 中 `.meta[name].harness` 对应的 `driver`；
   3. 无 `.meta` 但存在 `pending/<workspace>/<surface>.state` → `agy` 驱动；存在 `pending/<workspace>/<surface>.grok.state` → `grok` 驱动；
   4. 其余 → `generic` 驱动。
-- **未闭合提问与 Hook 驱动队列排空**：收件箱、队列和注册表归档保护共用按 `ask.id` 的判定；非 `ask` 根级旧回复按协议的历史规则解析。`agy` 与 `grok` 驱动共用 `pending/<workspace>/` 队列目录与事件有效判定，校验 `sessions.json` 中的目标归属后，仅对 `ask` 检查该条提问是否仍未闭合；`send` 不受闭合状态影响。
-- **新工作区落位重排（`route: "cmux"`）**：
-  - `cmux new-workspace` 默认按当前 UI 聚焦工作区插入；为避免后台派生受焦点漂移影响，`bin/drivers/generic.sh` 的 `municate_cmux_place_workspace()` 在 `new_workspace=1` 并解析出新工作区 UUID 后，优先用 `CMUX_SURFACE_ID` 在 `system.tree` 反查源工作区 UUID 与所属 `window.id`（未命中时再回退校验 `CMUX_WORKSPACE_ID` 存在于 `.windows[].workspaces[]`，避免 pane 移动后环境变量过时或误将 window ID 当作工作区）。
-  - 仅当源工作区与新工作区同属一个 `window.id` 且两者 UUID 不同时，统一传 UUID best-effort 执行 `cmux reorder-workspace --workspace <new_ws> --after <source_ws>`；命令失败或旧版 `cmux` 不支持时静默降级，不阻塞 `spawn`。
-  - 不额外处理 Workspace Group 归组；源工作区为 pinned 时沿用 cmux 行为落到未置顶区首行；同源连续派生呈 LIFO 顺序；`bin/drivers/opencode.sh` 工作区拉起行为保持不变。
-- **OpenCode 统一派发目录与工作区复用**：
-  - `harness_info.opencode` 默认声明 `"spawn_cwd": "~"`（`bin/lib/core.sh` 的 `agent_harness_spawn_cwd()` 展开为归一化 `$HOME` 传给 `session.create` 的 `location.directory`，`agy` 仍跟随 `$PWD`），统一归属 `~` 主 Resume 列表（环境纪律：不要在 `~` 根目录放 `AGENTS.md`，子仓库嵌套 `AGENTS.md` 由 OpenCode 按路径懒加载）。
-  - `bin/drivers/opencode.sh` 通过 `agent_opencode_has_live_tui()`（`system.tree` + 单次 `ps -eo pid=,tty=,args=` 纯 Bash `case` 匹配，排除 `mini` 等非分页子命令 + 位置参数 / `lsof -n -P` 核验真实目录，约 65ms）三态检测活跃 TUI：存在匹配 `~` 的 TUI 直接复用；确认缺失时自动 `cmux new-workspace --name OpenCode --cwd "$target_dir" --focus false --command "<opencode> --session <sid>"`（严禁注入 `CMUX_MUNICATE_STATE_DIR`）；无头环境跳过拉起。
+- **未闭合提问与 Hook 驱动队列排空**：收件箱、队列和注册表归档保护共用按 `ask.id` 的判定；`agy` 与 `grok` 共用 `pending/<workspace>/` 队列目录，仅对 `ask` 检查是否仍未闭合，`send` 不受闭合状态影响。
+- **新工作区落位重排与 OpenCode 工作区复用**：`route: "cmux"` 新派生工作区按源工作区位置 best-effort 重排至其正下方；`opencode` 统一归属 `$HOME` 并通过活跃 TUI 三态检测按需复用或自动拉起（实现细节见 [implementation.md](implementation.md) 第 2 节）。
 
 ---
 
@@ -133,24 +127,17 @@ sequenceDiagram
 
 ## 4. OpenCode TUI 依赖反转架构
 
-本机 OpenCode TUI 插件采用**依赖反转**，确保内层通用插件零硬编码知晓 `cmux-municate`：
+本机 OpenCode TUI 插件采用**依赖反转**，确保内层通用插件零硬编码知晓 `cmux-municate`（函数级实现与事件竞态细节见 [implementation.md](implementation.md) 第 3 节）：
 
-- **唯一外层适配插件（`integrations/opencode-tui/cmux-municate-ui/`，软链至 `~/.config/opencode/tui-plugins/cmux-municate-ui`）**：
-  - 监听 `session.created`，校验 `data.parentID` 为空且 `metadata["cmux-municate"].route === "api"`。
-  - **前置预设绑定与零实例竞态补齐**：通过带去重 `hydrated` 集合的 `syncBusPreset(sid, metadata)`，在 `session.created` 中先于 `tabs.enabled()` / `sourceIsHere` 与 `tabs.open(sid)` 调用（保留 `null` 哨兵阻断 `lastPresetId` 覆盖显式 `--model`）；同时在 `setup()` 启动时同步一次 `router.current()` 并监听 `session.viewed` 对 30 秒内新建的 `route === "api"` 会话补齐预设，避免零实例 `opencode --session` 漏接 `session.created`。
-  - **多窗口防重复弹 Tab**：`from_session` 非空时沿用 `sourceIsHere` 仅在发起方窗口开 Tab；`from_session` 为空（跨 Harness 如 `agy` 派发）时，仅当 `normalizeDir(context.location?.directory) === normalizeDir(data.location?.directory)` 时调用 `tabs.open(sid)`。
-  - **与加载顺序无关的活动卡片注册**：在 `tui.ts` 内以 `??=` 懒初始化 `globalThis[Symbol.for("opencode.tui.grok-style-activities")]` 并注册四动词卡片适配器（覆盖 `spawn`/`ask`/`answer`/`send`/`inbox`/`thread`/`roster`、`[Jump]` 跳转与非零退出标红）；同时建议在 `cli.json` 中将 `cmux-municate-ui` 置于插件列表末尾双保险。
-  - **热重载清理**：`dispose` 同时释放事件监听与活动卡片注册。
-- **可选内层通用插件契约**：
-  - `prompt-toolbar`：通过 `Symbol.for("opencode.tui.prompt-toolbar")` 暴露经合法性校验的 `setSessionPreset`（仅接受 `null` 或合法预设 ID），并在 `dispose` 时按引用比对清理全局符号。
-  - `grok-style-activities`：通过 `Symbol.for("opencode.tui.grok-style-activities")` 消费外部提取器并保留其显式返回的 `status: "error"` 错误状态。
-- **双向兜底**：缺失 `cmux-municate-ui` 时内层插件零报错回退默认行为；缺失任一内层插件时 `cmux-municate-ui` 通过可选链静默降级。
+- **唯一外层适配插件（`integrations/opencode-tui/cmux-municate-ui/`，软链至 `~/.config/opencode/tui-plugins/cmux-municate-ui`）**：负责监听新建会话事件、前置同步模型预设、按目录隔离防多窗口重复弹 Tab、注册四动词活动卡片及热重载清理。
+- **可选内层通用插件契约**：`prompt-toolbar`（模型预设绑定）与 `grok-style-activities`（活动卡片渲染）仅通过全局 Symbol 契约解耦协作。
+- **双向兜底**：缺失 `cmux-municate-ui` 时内层插件零报错回退默认行为；缺失任一内层插件时 `cmux-municate-ui` 静默降级。
 
 ---
 
-## 5. 演进留档与待办观察
+## 5. 待办观察与演进边界
 
-- **OpenCode 兼容无分页（无 Tab）模式**：当前 `cmux-municate-ui` 强依赖 OpenCode `cli.json` 开启 `"tabs": { "mode": "on" }` 以实现派生会话后台自动开 Tab；待办研究无分页模式下的替代交互（如 toast 提示、快捷键直跳子会话或按需唤起独立会话窗格），降低外部 OpenCode 用户的上手门槛。
-- **Grok Build 驱动与检索站角色**：通过 `bin/drivers/grok.sh` 接入 Grok Build（解析 `grok models` 列表行校验降级、`positional` 位置参数直启、8 项生命周期 Hook 状态机并过滤 `subagentType` 与按 `notificationType`/`reason` 分流、`pending/` 忙时排空队列、空白 composer 含 `Build anything` 占位屏读保护，以及可选 `context_window` 注册后入队在首个空闲窗口自动发送 `/context-window <size>`），支持在 `config.json` 中配置常驻复用的 `research` 检索角色；Claude Code / Codex 仍通过 `config.json` 以 `"driver": "generic"` 零代码接入。
-- **第三方套壳 TUI（如 `agy-pi`）**：因 `agy acp` 尚未开放 `rewind`/`undo` RPC 暂缓推进，通用适配设计与实测基线留档于 [tui-wrapper-guide.md](tui-wrapper-guide.md)。
-- **路由 B 本地 HTTP 直连观察**：`opencode api` CLI 冷启动约 44ms；如有高频批量派发需求，可在 `bin/drivers/opencode.sh` 增加直连 `~/.local/state/opencode/service.json` 的 `curl` 快路径（失败自动回退 CLI）。
+- **OpenCode 兼容无分页（无 Tab）模式**：当前 `cmux-municate-ui` 依赖 OpenCode `cli.json` 开启 `"tabs": { "mode": "on" }` 以实现派生会话后台自动开 Tab；待研无分页模式下的替代交互（如 toast 提示、快捷键直跳或按需唤起独立窗格）。
+- **第三方套壳 TUI（如 `agy-pi`）**：因 `agy acp` 尚未开放 `rewind`/`undo` RPC 暂缓推进，通用适配设计与实测基线见 [tui-wrapper-guide.md](tui-wrapper-guide.md)。
+- **路由 B 本地 HTTP 直连观察**：`opencode api` CLI 冷启动约 44ms；如有高频批量派发需求，可在 `bin/drivers/opencode.sh` 增加直连 `~/.local/state/opencode/service.json` 的 `curl` 快路径（失败回退 CLI）。
+- **Grok 自动溯源重绑**：待 Grok Build Hook 提供可靠的 turn-0 证据源后，可按 [session-rebind-design.md](session-rebind-design.md) 同一公共层契约接入；当前统一由 `init --rebind` 兜底。

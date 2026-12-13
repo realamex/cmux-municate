@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Modified from 0xNekr/cmux-bus (Apache-2.0) by realamex, 2026.
-# cmux-municate init [--state-dir DIR] [--opencode] [--as HARNESS] <session_name>
+# cmux-municate init [--state-dir DIR] [--opencode] [--rebind] [--as HARNESS] <session_name>
 # Bootstrap a bus and register <session_name> in sessions.json without writing
 # repository files.
 
@@ -8,18 +8,19 @@ set -euo pipefail
 
 
 usage() {
-    echo 'usage: cmux-municate init [bus options] [--opencode] [--as HARNESS] <name>'
+    echo 'usage: cmux-municate init [bus options] [--opencode] [--rebind] [--as HARNESS] <name>'
     municate_common_usage
 }
 municate_parse_common "$@"
 set -- ${CMUX_MUNICATE_REMAINING_ARGS[@]+"${CMUX_MUNICATE_REMAINING_ARGS[@]}"}
 address="${CMUX_SURFACE_ID:-}"
-harness="" name="" use_opencode=0
+harness="" name="" use_opencode=0 rebind=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0;;
         --no-files) ;;
         --opencode) use_opencode=1;;
+        --rebind) rebind=1;;
         --as) [ "$#" -ge 2 ] || exit 2; harness="$2"; shift;;
         --as=*) harness="${1#*=}";;
         -*) usage >&2; exit 2;;
@@ -43,14 +44,117 @@ if [ -n "$harness" ] && ! agent_harness_known "$harness"; then
     exit 2
 fi
 mkdir -p "$CMUX_MUNICATE_DIR"
+if [ "$rebind" -eq 1 ] && [ "$route" = api ]; then
+    agent_operation_lock "$(municate_context_lock_path "$address")"
+fi
 agent_operation_lock "$CMUX_MUNICATE_DIR/registry.lock"
 
-municate_initialize_registry
-if [ "$route" = api ]; then
+if [ "$rebind" -eq 1 ]; then
+    before="$(jq -c --arg n "$name" 'select(.sessions | has($n)) | [.sessions[$n], .meta[$n]]' "$CMUX_MUNICATE_SESSIONS_FILE" 2>/dev/null)" || before=""
+    if [ -z "$before" ]; then
+        echo "cmux-municate init: cannot rebind unknown session '$name'" >&2
+        exit 1
+    fi
+    old_address="$(jq -r '.[0]' <<< "$before")"
+    old_sid="$(jq -r '.[1].session_id // empty' <<< "$before")"
+    old_harness="$(jq -r '.[1].harness // empty' <<< "$before")"
+    old_driver="$(jq -r '.[1].session_driver // empty' <<< "$before")"
+    surface="" ref="" binding='{}'
+    if [ "$route" = cmux ]; then
+        if ! location="$(municate_cmux_terminal "$address" 2>/dev/null)"; then
+            if municate_terminal_inventory >/dev/null 2>&1; then
+                echo 'cmux-municate init: cannot resolve current cmux terminal; rebind blocked' >&2
+            else
+                echo 'cmux-municate init: cannot obtain live cmux terminal inventory; rebind blocked' >&2
+            fi
+            exit 1
+        fi
+        surface="$(jq -er '.id' <<< "$location")"
+        ref="$(jq -r '.ref // empty' <<< "$location")"
+        workspace="$(jq -er '.workspace_id' <<< "$location")"
+        effective_harness="$harness"
+        if ! municate_is_opencode_target "$old_address"; then effective_harness="${harness:-$old_harness}"; fi
+        driver="$(municate_pane_driver "$effective_harness" "$workspace" "$surface")"
+        if [ -z "$driver" ] && [ -n "$old_sid" ]; then
+            driver="$old_driver"
+            [ -n "$driver" ] || driver="$(municate_pane_driver "$old_harness" "$workspace" "$surface")"
+        fi
+        case "$driver" in
+            agy|grok)
+                if ! sid="$(municate_pane_session_id "$driver" "$workspace" "$surface")"; then
+                    echo 'cmux-municate init: current Hook session ID unavailable; rebind blocked' >&2
+                    exit 1
+                fi
+                binding="$(jq -nc --arg sid "$sid" --arg driver "$driver" '{session_id:$sid,session_driver:$driver}')";;
+            '')
+                if [ -n "$old_sid" ]; then
+                    echo 'cmux-municate init: current Hook driver unavailable; rebind blocked' >&2
+                    exit 1
+                fi;;
+        esac
+        address="$surface"
+    fi
+    if [ -n "$old_sid" ]; then
+        if [ -z "$old_driver" ] && [ -n "$old_harness" ]; then
+            old_driver="$(agent_harness_field "$old_harness" driver)"
+        fi
+        if [[ "$old_driver" != agy && "$old_driver" != grok ]]; then
+            echo 'cmux-municate init: registered Hook driver unavailable; rebind blocked' >&2
+            exit 1
+        fi
+        status=0
+        municate_sid_live_elsewhere "$old_driver" "$old_sid" "$surface" 2>/dev/null || status=$?
+        case "$status" in
+            1) ;;
+            0) echo "cmux-municate init: session '$name' ($old_sid) is still active in another pane; rebind blocked" >&2; exit 1;;
+            *) echo 'cmux-municate init: cannot obtain live cmux terminal inventory; rebind blocked' >&2; exit 1;;
+        esac
+    elif ! municate_is_opencode_target "$old_address" && [ "$old_address" != "$address" ] && [ "$old_address" != "$ref" ]; then
+        if ! live="$(municate_live_surfaces confirmed 2>/dev/null)"; then
+            echo 'cmux-municate init: cannot obtain live cmux terminal inventory; rebind blocked' >&2
+            exit 1
+        fi
+        if grep -qxF -- "$old_address" <<< "$live"; then
+            echo "cmux-municate init: session '$name' is still active in another pane; rebind blocked" >&2
+            exit 1
+        fi
+    fi
+    municate_initialize_registry
+    aliases="$(jq -c --arg n "$name" --arg a "$address" --arg ref "$ref" --arg route "$route" --argjson binding "$binding" '
+        .meta as $m | .sessions | to_entries | map(select(.key != $n and
+            (.value == $a or ($ref != "" and .value == $ref)) and
+            ($route == "api" or (($m[.key].session_id // "") as $sid | $sid == "" or $sid == $binding.session_id))) |
+            {key, value:[.value,$m[.key]]}) | from_entries' "$CMUX_MUNICATE_SESSIONS_FILE")"
+    tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")"
+    trap 'rm -f "$tmp"; agent_operation_unlock' EXIT
+    jq --arg n "$name" --arg a "$address" --arg old "$old_address" --arg h "$harness" --arg route "$route" \
+        --argjson binding "$binding" --argjson aliases "$aliases" --argjson now "$(date +%s)" '
+        ($aliases | keys | map([.])) as $remove |
+        .sessions |= delpaths($remove) | .meta |= ((. // {}) | delpaths($remove)) |
+        .sessions[$n] = $a |
+        .meta[$n] |= ((. // {}) | .registered_at //= $now | .route = $route |
+            del(.session_id, .session_driver) |
+            if $route == "api" then
+                .opencode_session_id = ($a | ltrimstr("opencode:")) |
+                if ($old | startswith("opencode:")) then .harness //= $h else .harness = $h end
+            else
+                if ($old | startswith("opencode:")) then del(.opencode_session_id, .agent, .harness) else . end |
+                if $h != "" then .harness = $h else . end |
+                . + $binding
+            end)' "$CMUX_MUNICATE_SESSIONS_FILE" > "$tmp"
+    after="$(jq -c --arg n "$name" '[.sessions[$n], .meta[$n]]' "$tmp")"
+    mv "$tmp" "$CMUX_MUNICATE_SESSIONS_FILE"
+    agent_operation_unlock "$CMUX_MUNICATE_DIR/registry.lock"
+    if [ "$route" = api ]; then
+        municate_finish_registration "$address" "$name" "$before" "$after" '' null "$aliases"
+    fi
+elif [ "$route" = api ]; then
+    municate_initialize_registry
     agent_operation_unlock
     name="$(CMUX_MUNICATE_REGISTER_SELF=1 CMUX_MUNICATE_TRUST_TARGET="$address" \
         municate_register_target "$address" "$name" "$(jq -nc --arg h "$harness" '{harness:$h,route:"api",self:true}')")"
 else
+    municate_initialize_registry
     old_address="$(jq -r --arg n "$name" '.sessions[$n] // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
     stale=0
     if [ -n "$old_address" ] && [ "$old_address" != "$address" ]; then
@@ -70,6 +174,14 @@ else
         binding="$(municate_initial_pane_binding "$harness" "${CMUX_WORKSPACE_ID:-}" "$address")"
     elif location="$(municate_cmux_terminal "$address" 2>/dev/null)"; then
         binding="$(municate_initial_pane_binding "$harness" "$(jq -r '.workspace_id' <<< "$location")" "$(jq -r '.id' <<< "$location")")"
+    fi
+    if [ "$old_address" = "$address" ]; then
+        old_sid="$(jq -r --arg n "$name" '.meta[$n].session_id // empty' "$CMUX_MUNICATE_SESSIONS_FILE")"
+        sid="$(jq -r '.session_id // empty' <<< "$binding")"
+        if [ -n "$old_sid" ] && [ -n "$sid" ] && [ "$old_sid" != "$sid" ]; then
+            echo "cmux-municate init: '$name' is bound to another session on this pane; run 'cmux-municate init --rebind $name' to rebind or pick a new name" >&2
+            exit 1
+        fi
     fi
     tmp="$(mktemp "$CMUX_MUNICATE_SESSIONS_FILE.tmp.XXXXXX")"
     trap 'rm -f "$tmp"; agent_operation_unlock' EXIT

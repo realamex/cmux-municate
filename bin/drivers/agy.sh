@@ -61,6 +61,16 @@ municate_pending_dir() {
     printf '%s/cmux-municate/pending/%s\n' "$(municate_state_home)" "$1"
 }
 
+agy_initial_doorbell() {
+    local sid="$1" brain="${AGY_BRAIN_DIR:-$HOME/.gemini/antigravity-cli/brain}"
+    [[ "$sid" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    head -n 10 "$brain/$sid/.system_generated/logs/transcript.jsonl" | jq -nRer '
+        first(inputs | fromjson? | objects | select(.type == "USER_INPUT")) |
+        first(.content | strings | split("\n")[] | capture(
+            "^\\[cmux-municate (?<kind>send|ask|answer|block) · (?<from>[a-zA-Z0-9_-]+) · (?<id>[A-Za-z0-9]+)(?: ref=[^ \\]]+)?(?: (?<bus>(?:channel|state-dir)=.+))?\\]$") ) |
+        [.kind,.from,.id,(.bus // "")] | join("\t")'
+}
+
 municate_agy_hook() (
     local hook="$1" payload="$2" workspace="${CMUX_WORKSPACE_ID:-}" surface="${CMUX_SURFACE_ID:-}"
     local dir state_file tmp conversation state previous current
