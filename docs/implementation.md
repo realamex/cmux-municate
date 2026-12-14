@@ -78,3 +78,29 @@
 - **`grok` 驱动**：
   - 结合 8 项生命周期 Hook（`SessionStart`/`UserPromptSubmit`/`PreToolUse`/`Notification`/`Stop`/`StopCancelled`/`StopFailure`/`SessionEnd`），过滤带 `subagentType` 的子会话事件，`Notification` 仅 `permission_prompt` 标 `blocked`、`idle_prompt` 标 `idle`，`Stop` 校验 `reason == "end_turn"`。
   - 屏读要求底部 composer 为空（兼容 `Build anything` 占位）且不含 `Ctrl+c:cancel`；直启使用 `positional` 位置参数；支持解析 `grok models` 列表行降级与可选 `context_window`（注册后入队在首个空闲窗口自动发送 `/context-window <size>`）。
+
+---
+
+## 5. 全格式目标寻址与 cmux 多 ID 分层解析（`bin/lib/core.sh`）
+
+> **设计依据**：[cmux-id-resolution-design.md](cmux-id-resolution-design.md)
+
+### 5.1 输入归一与类型限域（`municate_parse_target`、`municate_resolve_address`）
+- `municate_parse_target` 优先匹配 `opencode:ses_*` / `ses_*`；对其余裸 UUID、`cmux://` 链接、短引用（`surface:N` / `workspace:N` / `pane:N`）与粘贴键值（`workspace_id=<UUID>` / `surface_id=<UUID>` / `pane_id=<UUID>`）统一委托 `municate_resolve_address "$target" any terminal`。
+- **严格类型限域**：
+  - `cmux://surface/<UUID>[?stable_surface_id=<UUID>]` 锁定 `kind=surface`，仅解析路径 `surface` UUID 与 `stable_surface_id`，绝不借 `stable_workspace_id` 降级到同工作区其他终端；
+  - `cmux://workspace/<UUID>[?stable_workspace_id=<UUID>]` 锁定 `kind=workspace`，仅解析路径 `workspace` UUID 与 `stable_workspace_id`；
+  - `workspace_id=` / `surface_id=` / `pane_id=` 与 `workspace:N` / `surface:N` / `pane:N` 锁定对应 `kind`；仅裸 UUID 保留 `kind=any` 跨类型查表。
+
+### 5.2 三层解析链与实时回查（`municate_live_address` / `municate_cmux_catalog` / `municate_stable_address` / `municate_resolve_workspace`）
+- **第 1 层（实时 `cmux rpc system.tree`）**：由 `municate_live_address` 单次扫描实时树，按 `surfaces[].id` → `workspaces[].id` → `panes[].id`（忽略大小写，同时比对 `.ref`）顺序匹配；命中目标即便无存活终端也立即终结，不继续回退。
+- **第 2 层（实时 `cmux rpc surface.catalog`）**：仅第 1 层未命中且目标非 `pane`/短引用时由 `municate_cmux_catalog` + `municate_stable_address` 扫描 `.projections[]`（实测 `cmux 0.65.2` 含 `surface_id`、`workspace_id`、`panel_id`、`resource`、`stable_surface_id`、`stable_workspace_id`），跨类型时优先 `surface` 于 `workspace`，多值歧义报错。
+- **第 3 层（`~/Library/Application Support/cmux/session-com.cmuxterm.app.json` 快照兜底）**：仅前两层未命中且快照可读时由 `municate_stable_address` 按 `stableSurfaceId` / `stableId` 映射运行时 ID。
+- **强制实时回查与 `spawn` 兼容**：第 2/3 层命中后均重新拉取实时 `system.tree` 回查存活；`municate_resolve_workspace` 委托 `municate_resolve_address "$1" workspace "${2:-workspace}"`，保持 `mode=workspace` 返回工作区对象，兼容 `spawn` 既有调用。
+
+### 5.3 多终端工作区消歧与错误契约（`bin/lib/core.sh`、`bin/cmd/send`）
+- 当目标解析为终端（`mode=terminal`）时，收集实时树中匹配目标下所有 `type == "terminal"` 的去重存活 `surface`：
+  - 恰好 1 个：返回该运行时 `surface` 对象，由 `municate_parse_target` 输出 `.id`；
+  - 0 个：stderr 输出 `no live terminal in <kind> <target>`，内部返回 `2`；
+  - 大于 1 个：所有工作区/窗格级输入（含 `cmux://workspace/...`、`workspace_id=...`、`workspace:N`、`pane:N` 与裸 `workspace`/`pane` UUID）一律 fail-closed，不取焦点、不按快照交集过滤，stderr 列出全部候选 `surface_id`（附 `sessions.json` 已登记短名），内部返回 `2`。
+- `bin/cmd/send`（及 `ask`）遇 `municate_parse_target` 返回 `2` 时直接对外 `exit 1`，透传底层具体诊断信息而不以泛化文案覆盖；`send --help` 同步更新 `to` 说明，`SKILL.md` 保持精简不改。

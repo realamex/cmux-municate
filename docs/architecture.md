@@ -87,6 +87,7 @@ flowchart TD
   4. 其余 → `generic` 驱动。
 - **未闭合提问与 Hook 驱动队列排空**：收件箱、队列和注册表归档保护共用按 `ask.id` 的判定；`agy` 与 `grok` 共用 `pending/<workspace>/` 队列目录，仅对 `ask` 检查是否仍未闭合，`send` 不受闭合状态影响。
 - **新工作区落位重排与 OpenCode 工作区复用**：`route: "cmux"` 新派生工作区按源工作区位置 best-effort 重排至其正下方；`opencode` 统一归属 `$HOME` 并通过活跃 TUI 三态检测按需复用或自动拉起（实现细节见 [implementation.md](implementation.md) 第 2 节）。
+- **cmux 多 ID 分层寻址**：`send` / `ask` 原生识别运行时 `surface_id`/`workspace_id`/`pane_id`、短引用（`surface:N`/`workspace:N`/`pane:N`）、粘贴键值（`workspace_id=`/`surface_id=`）及新旧 `cmux://` 链接，按「实时 `system.tree` → `surface.catalog` → `session-*.json` 兜底且回查实时树存活」三层解析，多终端工作区统一 fail-closed 并列出候选（设计见 [cmux-id-resolution-design.md](cmux-id-resolution-design.md)，施工细节见 [implementation.md](implementation.md) 第 5 节）。
 
 ---
 

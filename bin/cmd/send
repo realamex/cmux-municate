@@ -9,7 +9,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<EOF
 usage: cmux-municate send [--state-dir DIR] <to> [type] [flags] <body...> | --body-file PATH
-  to       agent name, session/surface address, comma-separated recipients, 'all', or 'user'
+  to       agent name, session/surface/workspace address (UUID, ref, key=value, pane or cmux:// link), comma-separated recipients, 'all', or 'user'
   type     send (default) | ask | answer | block
   --       start literal body after the recipient or options
   --ref ID         parent event id (chains the thread)
@@ -151,7 +151,6 @@ while IFS= read -r recipient; do
         fi
         recipient="$(CMUX_MUNICATE_TRUST_TARGET= municate_register_target "$address")"
     elif [ "$?" -ne 1 ]; then
-        echo "cmux-municate send: could not resolve direct target '$recipient'" >&2
         exit 1
     fi
     [ "$recipient" != "$from" ] || continue

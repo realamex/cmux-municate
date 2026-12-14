@@ -28,6 +28,10 @@ cat > "$scratch/bin/cmux" <<'CMUX'
 printf '%s\n' "$*" >> "$CMUX_LOG"
 case "$1" in
     rpc)
+        if [ "$2" = surface.catalog ]; then
+            [ -n "${CMUX_FIXTURE_CATALOG:-}" ] || exit 1
+            cat "$CMUX_FIXTURE_CATALOG"; exit
+        fi
         if [ -n "${CMUX_FIXTURE_TREE:-}" ]; then cat "$CMUX_FIXTURE_TREE"; exit; fi
         child=""; [ ! -s "$WORKSPACE_LOG" ] || child="$CHILD_WORKSPACE"
         jq -nc --arg ws "${CMUX_FIXTURE_WORKSPACE:-$CMUX_WORKSPACE_ID}" --arg child "$child" \
@@ -376,10 +380,20 @@ mkdir -p "${snapshot%/*}"
 jq -nc --arg ws "$CMUX_WORKSPACE_ID" --arg pane "$DIRECT" --arg focused "$DIRECT" '
     {windows:[{tabManager:{workspaces:[{workspaceId:$ws,stableId:"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
         focusedPanelId:$focused,panels:[{id:$pane,stableSurfaceId:"dddddddd-dddd-dddd-dddd-dddddddddddd"}]}]}}]}' > "$snapshot"
-for address in "$DIRECT" cmux://surface/dddddddd-dddd-dddd-dddd-dddddddddddd cmux://workspace/eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee; do
-    cmux-municate send "$address" send 'same terminal' >/dev/null
+workspace_link=cmux://workspace/eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee
+expect_exit 1 cmux-municate ask "$workspace_link" ambiguous
+for candidate in "$CMUX_SURFACE_ID" "$CALLEE" "$DIRECT" caller callee fixture; do
+    grep -Fq "$candidate" "$scratch/error" || fail "missing candidate $candidate"
 done
-jq -se '[.[] | select(.body == "same terminal") | .to] == ["fixture","fixture","fixture"]' "$BUS/bus.jsonl" >/dev/null
+cmux rpc system.tree | jq --arg d "$DIRECT" '.windows[0].workspaces[0].panes[0] |=
+    (.ref="pane:1" | .surfaces |= map(select(.id == $d)))' > "$scratch/single-tree"
+for address in "$DIRECT" cmux://surface/dddddddd-dddd-dddd-dddd-dddddddddddd "$workspace_link" workspace:1 pane:1; do
+    CMUX_FIXTURE_TREE="$scratch/single-tree" cmux-municate send "$address" send 'same terminal' >/dev/null
+done
+jq -se '[.[] | select(.body == "same terminal") | .to] == [range(5) | "fixture"]' "$BUS/bus.jsonl" >/dev/null
+jq -nc --arg d "$DIRECT" '{projections:[{surface_id:$d,stable_surface_id:"ffffffff-ffff-ffff-ffff-ffffffffffff"}]}' > "$scratch/catalog"
+CMUX_FIXTURE_CATALOG="$scratch/catalog" cmux-municate send "cmux://surface/$CHILD_WORKSPACE?stable_surface_id=ffffffff-ffff-ffff-ffff-ffffffffffff" catalog >/dev/null
+echo 'ok - direct addressing, catalog, snapshot and workspace ambiguity'
 jq '.sessions += {probe1:"opencode:ses_probe123451",probe2:"opencode:ses_probe123452",probe3:"opencode:ses_probe123453"}' "$BUS/sessions.json" > "$scratch/registry"
 mv "$scratch/registry" "$BUS/sessions.json"
 : > "$API_LOG"

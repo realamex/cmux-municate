@@ -600,52 +600,106 @@ municate_cmux_terminal() {
 
 municate_uuid_pattern='[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 
-municate_resolve_workspace() {
-    local requested="$1" mode="${2:-workspace}" snapshot tree
+municate_cmux_catalog() {
+    cmux rpc surface.catalog | jq -ce 'select(.projections | type == "array")'
+}
+
+# Normalize both stable-ID sources to a unique typed runtime address.
+municate_stable_address() {
+    jq -r --arg kind "$1" --arg id "$2" --arg source "$3" '
+        def matches: type == "string" and ascii_downcase == ($id | ascii_downcase);
+        def mappings:
+            if $source == "catalog" then .projections[] |
+                (["surface",.stable_surface_id,.surface_id], ["workspace",.stable_workspace_id,.workspace_id])
+            else .windows[] |
+                ((.tabManager.workspaces[]? | ["workspace",.stableId,.workspaceId]),
+                 ((.tabManager.workspaces[]?.panels[]?, .dock.panels[]?) | ["surface",.stableSurfaceId,.id]))
+            end;
+        [mappings | select(($kind == "any" or .[0] == $kind) and (.[1] | matches)) |
+            [.[0], (.[2] | ascii_downcase)]] | unique |
+        if any(.[][0]; . == "surface") then map(select(.[0] == "surface")) else . end |
+        if length > 1 then error("ambiguous stable ID " + $id) else .[] | @tsv end'
+}
+
+# A live match with no terminal is final, not a miss eligible for fallback.
+municate_live_address() {
+    jq -c --arg kind "$1" --arg id "$2" --arg mode "$3" '
+        def matches($type): ($kind == "any" or $kind == $type) and
+            (((.id // "") | ascii_downcase) == ($id | ascii_downcase) or .ref == $id);
+        def workspaces: .windows[].workspaces[];
+        def panes: workspaces | .panes[];
+        def terminals: map(select(.type == "terminal")) | unique_by(.id);
+        first(panes | .surfaces[] | select(matches("surface")) | {kind:"surface",items:([.] | terminals)}) //
+        first(workspaces | select(matches("workspace")) |
+            {kind:"workspace",items:(if $mode == "workspace" then [.] else [.panes[].surfaces[]] | terminals end)}) //
+        first(panes | select(matches("pane")) | {kind:"pane",items:(.surfaces | terminals)}) // empty'
+}
+
+municate_resolve_address() {
+    local target="$1" kind="$2" mode="$3" id="$1" stable="" pattern tree result catalog mapping="" snapshot
     snapshot="$HOME/Library/Application Support/cmux/session-com.cmuxterm.app.json"
-    tree="$(municate_cmux_tree)" || return 1
-    if [[ "$requested" != cmux://* ]]; then
-        jq -ce --arg ws "$requested" 'first(.windows[].workspaces[] | select(.id == $ws or .ref == $ws)) // empty' <<< "$tree"
-        return $?
+    pattern="^cmux://(workspace|surface)/($municate_uuid_pattern)([?].*)?$"
+    if [[ "$target" =~ $pattern ]]; then
+        kind="${BASH_REMATCH[1]}" id="${BASH_REMATCH[2]}"
+        pattern="[?&]stable_${kind}_id=($municate_uuid_pattern)(&|$)"
+        if [[ "$target" =~ $pattern ]]; then stable="${BASH_REMATCH[1]}"; fi
+    elif [[ "$target" =~ ^(workspace|surface|pane)_id=($municate_uuid_pattern)$ ]]; then
+        kind="${BASH_REMATCH[1]}" id="${BASH_REMATCH[2]}"
+    elif [[ "$target" =~ ^(workspace|surface|pane):[0-9]+$ ]]; then
+        kind="${target%%:*}"
+    elif ! [[ "$target" =~ ^$municate_uuid_pattern$ ]]; then
+        echo "$AGENT_CMD: invalid cmux address '$target'" >&2; return 2
     fi
-    [[ "$requested" =~ ^cmux://workspace/($municate_uuid_pattern)$ ]] || return 1
-    jq -ce --arg ws "${BASH_REMATCH[1]}" --arg mode "$mode" --slurpfile snapshot "$snapshot" '
-        def matches($id): type == "string" and ascii_downcase == ($id | ascii_downcase);
-        [.windows[].workspaces[]] as $live |
-        [$snapshot[].windows[].tabManager.workspaces[]] as $saved |
-        (first($saved[] | select(.stableId | matches($ws))) //
-         first($saved[] | select(.workspaceId | matches($ws)))) as $workspace |
-        first($live[] | select(.id | matches($workspace.workspaceId))) |
-        if $mode == "workspace" then . else
-            ([.panes[].surfaces[] | select(.type == "terminal") | . as $surface |
-              select(any($workspace.panels[]; .id | matches($surface.id)))]) as $candidates |
-            if ($candidates | length) == 1 then $candidates[0]
-            else first($candidates[] | select(.id | matches($workspace.focusedPanelId // ""))) //
-                 error("cannot select a live workspace terminal; candidates: " + ($candidates | map(.id) | join(", ")))
-            end
-        end
-    ' <<< "$tree"
+    if [ "$mode" = workspace ] && [ "$kind" != workspace ]; then return 2; fi
+    tree="$(municate_cmux_tree)" || { echo "$AGENT_CMD: cannot obtain live cmux tree" >&2; return 2; }
+    result="$(municate_live_address "$kind" "$id" "$mode" <<< "$tree")" || return 2
+    if [ -z "$result" ] && [ "$kind" != pane ] && [[ "$id" != *:* ]]; then
+        stable="${stable:-$id}"
+        if catalog="$(municate_cmux_catalog 2>/dev/null)"; then
+            mapping="$(municate_stable_address "$kind" "$stable" catalog <<< "$catalog")" || return 2
+        fi
+        if [ -z "$mapping" ] && [ -r "$snapshot" ]; then
+            mapping="$(municate_stable_address "$kind" "$stable" snapshot < "$snapshot")" || return 2
+        fi
+        if [ -n "$mapping" ]; then
+            read -r kind id <<< "$mapping"
+            [[ "$id" =~ ^$municate_uuid_pattern$ ]] || { echo "$AGENT_CMD: invalid runtime ID for '$target'" >&2; return 2; }
+            tree="$(municate_cmux_tree)" || { echo "$AGENT_CMD: cannot recheck live cmux tree" >&2; return 2; }
+            result="$(municate_live_address "$kind" "$id" "$mode" <<< "$tree")" || return 2
+        fi
+    fi
+    if [ -z "$result" ]; then
+        echo "$AGENT_CMD: '$target' not found in live surfaces/workspaces/panes or stable ID mappings" >&2
+        return 2
+    fi
+    case "$(jq '.items | length' <<< "$result")" in
+        1) jq -ce '.items[0]' <<< "$result";;
+        0) echo "$AGENT_CMD: no live terminal in $(jq -r '.kind' <<< "$result") $target" >&2; return 2;;
+        *) echo "$AGENT_CMD: multiple live terminals in $target; candidates:" >&2
+           jq -r --slurpfile registry "${CMUX_MUNICATE_SESSIONS_FILE:-/dev/null}" '
+               .items[] as $s | [($registry[0].sessions // {}) | to_entries[] |
+                   select((.value | ascii_downcase) == ($s.id | ascii_downcase) or .value == $s.ref) | .key] |
+               "  " + $s.id + (if length > 0 then " (" + join(", ") + ")" else "" end)' <<< "$result" >&2
+           return 2;;
+    esac
+}
+
+municate_resolve_workspace() {
+    municate_resolve_address "$1" workspace "${2:-workspace}"
 }
 
 # 1 means a registry name; 2 means a direct address that could not be resolved.
 municate_parse_target() {
-    local target="$1" id
+    local target="$1" terminal
     if [[ "$target" =~ ^opencode:ses_[A-Za-z0-9]+$ ]]; then
         printf '%s\n' "$target"
     elif [[ "$target" =~ ^ses_[A-Za-z0-9]{8,}$ ]]; then
         printf 'opencode:%s\n' "$target"
-    elif [[ "$target" =~ ^surface:[0-9]+$ || "$target" =~ ^$municate_uuid_pattern$ ]]; then
-        printf '%s\n' "$target"
-    elif [[ "$target" == cmux://workspace/* ]]; then
-        municate_resolve_workspace "$target" terminal | jq -er '.id' || return 2
-    elif [[ "$target" =~ ^cmux://surface/($municate_uuid_pattern)$ ]]; then
-        id="${BASH_REMATCH[1]}"
-        jq -er --arg id "$id" '
-            first(.windows[] | (.tabManager.workspaces[].panels[], .dock.panels[]?) |
-                  select((.stableSurfaceId // "" | ascii_downcase) == ($id | ascii_downcase)) | .id) // empty
-        ' "$HOME/Library/Application Support/cmux/session-com.cmuxterm.app.json" || return 2
-    elif [[ "$target" == cmux://* || "$target" == opencode:* || "$target" == surface:* ]]; then
-        return 2
+    elif [[ "$target" == opencode:* ]]; then
+        echo "$AGENT_CMD: invalid OpenCode address '$target'" >&2; return 2
+    elif [[ "$target" =~ ^$municate_uuid_pattern$ || "$target" =~ ^(cmux://|(surface|workspace|pane)(:|_id=)) ]]; then
+        terminal="$(municate_resolve_address "$target" any terminal)" || return 2
+        jq -er '.id' <<< "$terminal" || return 2
     else
         return 1
     fi
